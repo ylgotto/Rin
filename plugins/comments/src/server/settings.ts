@@ -1,5 +1,6 @@
 import { BLOG_SETTING_KEYS, type StoredCommentsConfig } from "@openrin/blog-core/contracts";
 import { createJsonSettingsSection } from "@openrin/server/host-settings-sections";
+import { DEFAULT_GRAVATAR_BASE_URL, normalizeGravatarBaseUrl } from "./gravatar.ts";
 
 export type { StoredCommentsConfig };
 
@@ -11,6 +12,8 @@ export const DEFAULT_COMMENTS_CONFIG: StoredCommentsConfig = {
   notifyOnReply: true,
   notifyOnApproval: true,
   cooldownSeconds: DEFAULT_COMMENTS_COOLDOWN_SECONDS,
+  gravatarEnabled: true,
+  gravatarBaseUrl: DEFAULT_GRAVATAR_BASE_URL,
 };
 
 function normalizeCooldownSeconds(raw: unknown): number {
@@ -32,7 +35,18 @@ export function normalizeCommentsConfig(
     notifyOnReply: raw?.notifyOnReply !== false,
     notifyOnApproval: raw?.notifyOnApproval !== false,
     cooldownSeconds: normalizeCooldownSeconds(raw?.cooldownSeconds),
+    gravatarEnabled: raw?.gravatarEnabled !== false,
+    gravatarBaseUrl: normalizeGravatarBaseUrl(raw?.gravatarBaseUrl),
   };
+}
+
+export function parseCommentsConfigJson(raw: string | undefined | null): StoredCommentsConfig {
+  if (!raw) return DEFAULT_COMMENTS_CONFIG;
+  try {
+    return normalizeCommentsConfig(JSON.parse(raw) as Partial<StoredCommentsConfig>);
+  } catch {
+    return DEFAULT_COMMENTS_CONFIG;
+  }
 }
 
 export const commentsSettingsSection = createJsonSettingsSection<StoredCommentsConfig>({

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { formatIsoDateTime, useAdminI18n } from "@openrin/admin-runtime";
+import { useAdminI18n } from "@openrin/admin-runtime";
 import type { AdminCommentDTO, CommentStatus } from "@openrin/blog-core/contracts";
 import {
   RinBadge,
@@ -13,9 +13,12 @@ import {
 } from "@openrin/ui";
 import { Check, FileText } from "lucide-vue-next";
 import { computed } from "vue";
+import { formatDateTimeInTz } from "../lib/format-time.ts";
+import { entryPublicHref as buildEntryHref, resolveBrowserTimeZone } from "./helpers.ts";
 
 const props = defineProps<{
   comment: AdminCommentDTO;
+  timezone?: string;
   selectedEntryId: number | null;
   selecting: boolean;
   selected: boolean;
@@ -32,10 +35,11 @@ const emit = defineEmits<{
 
 const { t } = useAdminI18n();
 
-const entryPublicHref = computed(() => {
-  const slug = encodeURIComponent(props.comment.entrySlug);
-  return props.comment.entryType === "page" ? `/${slug}` : `/post/${slug}`;
-});
+const activeTimeZone = computed(() => resolveBrowserTimeZone(props.timezone));
+
+const entryPublicHref = computed(() =>
+  buildEntryHref(props.comment.entrySlug, props.comment.entryType),
+);
 </script>
 
 <template>
@@ -48,7 +52,7 @@ const entryPublicHref = computed(() => {
     @click="emit('itemClick', $event)"
   >
     <RinRow :gap="3" align="start" justify="between" wrap>
-      <RinRow :gap="3" align="start" style="flex: 1 1 0%; min-width: 0;">
+      <RinRow :gap="3" align="start" style="flex: 1 1 14rem; min-width: 0;">
         <RinCheckbox
           v-if="selecting"
           class="admin-select-checkbox"
@@ -83,7 +87,7 @@ const entryPublicHref = computed(() => {
             {{ comment.content }}
           </p>
           <span class="rin-text" data-size="xs" data-tone="muted">
-            {{ formatIsoDateTime(comment.createdAt) }}
+            {{ formatDateTimeInTz(comment.createdAt, activeTimeZone, { seconds: true }) }}
           </span>
         </RinColumn>
       </RinRow>
@@ -122,7 +126,7 @@ const entryPublicHref = computed(() => {
   font-size: inherit;
   text-decoration: none;
   cursor: pointer;
-  transition: color 0.15s ease;
+  transition: color var(--rin-motion-fast);
 
   &:hover {
     color: var(--rin-accent);

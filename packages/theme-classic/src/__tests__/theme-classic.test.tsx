@@ -198,7 +198,7 @@ describe("@openrin/theme-classic settings and palette", () => {
             renderedHtml: "<p>Trusted <strong>body</strong></p>",
             contentMd: "Trusted **body**",
             renderVersion: 1,
-            renderMode: "browser-full",
+            renderMode: "edge-fallback",
             listed: true,
             toc: [],
             features: { hasCode: false, hasMath: false, hasMermaid: false, hasImages: false },
@@ -392,8 +392,25 @@ describe("@openrin/theme-classic settings and palette", () => {
     expect(noInvertHtml).not.toContain("is-svg-invert");
   });
 
-  test("gates admin entry links on showAdminEntry while keeping triple-click secret admin marker and flat always-expanded TOC", async () => {
+  test("gates header admin entry on showAdminEntry, omits footer admin link and shortcut, and keeps flat always-expanded TOC", async () => {
     const render = { origin: "https://rin.example", pathname: "/" };
+    const enabledAdminSite = createTestSite({ showAdminEntry: true });
+    const enabledHomeHtml = await renderHtmlDocument(
+      themeClassic.pages.Home!({
+        model: { site: enabledAdminSite, entries: [], total: 0, page: 1, pageSize: 10 },
+        slots: {},
+        render,
+      }),
+    );
+    const enabledHeader =
+      enabledHomeHtml.match(/<header class="classic-header"[\s\S]*?<\/header>/)?.[0] ?? "";
+    const enabledFooter =
+      enabledHomeHtml.match(/<footer class="classic-footer[^"]*">[\s\S]*?<\/footer>/)?.[0] ?? "";
+    expect(enabledHeader).toContain('href="/admin/"');
+    expect(enabledFooter).not.toContain("data-classic-secret-admin");
+    expect(enabledFooter).not.toContain("/admin/");
+    expect(BODY_ENHANCE_SCRIPT).not.toContain("data-classic-secret-admin");
+
     const hiddenAdminSite = createTestSite({ showAdminEntry: false });
     const homeHtml = await renderHtmlDocument(
       themeClassic.pages.Home!({
@@ -403,7 +420,7 @@ describe("@openrin/theme-classic settings and palette", () => {
       }),
     );
     expect(homeHtml).not.toContain('href="/admin/"');
-    expect(homeHtml).toContain('data-classic-secret-admin="/admin/"');
+    expect(homeHtml).not.toContain("data-classic-secret-admin");
 
     const entryHtml = await renderHtmlDocument(
       themeClassic.pages.Entry!({
@@ -437,7 +454,7 @@ describe("@openrin/theme-classic settings and palette", () => {
             ],
             features: { hasCode: false, hasMath: false, hasMermaid: false, hasImages: false },
             renderVersion: 2,
-            renderMode: "browser-full",
+            renderMode: "edge-fallback",
           },
           stats: { entryId: 1, pv: 0, uv: 0 },
           comments: [],
@@ -499,7 +516,7 @@ describe("@openrin/theme-classic settings and palette", () => {
             toc,
             features: { hasCode: false, hasMath: false, hasMermaid: false, hasImages: false },
             renderVersion: 2,
-            renderMode: "browser-full",
+            renderMode: "edge-fallback",
           },
           stats: { entryId: 2, pv: 0, uv: 0 },
           comments: [],
@@ -513,6 +530,8 @@ describe("@openrin/theme-classic settings and palette", () => {
       expect(html).toContain(`data-level="${level}"`);
     }
     const desktopSection = html.split('<aside class="classic-desktop-toc"')[1] ?? "";
+    expect(desktopSection).toContain('data-rin-comments-toc-anchor=""');
+    expect(desktopSection).toContain('data-rin-toc-list=""');
     expect(desktopSection).toContain('class="classic-toc-item"');
     expect(desktopSection).not.toContain("classic-toc-group");
     expect(desktopSection).not.toContain("classic-toc-toggle");
@@ -803,7 +822,7 @@ describe("@openrin/theme-classic settings and palette", () => {
     expect(slottedHtml).toContain("FooterSponsor");
   });
 
-  test("renders custom footerHtml before footerExtra and copyright/RSS/Admin row (#608)", async () => {
+  test("renders custom footerHtml before footerExtra and copyright/RSS row (#608)", async () => {
     const site = {
       ...createTestSite(),
       footerHtml: '<p><a href="/icp">ICP 123456</a></p>',
@@ -926,7 +945,7 @@ describe("@openrin/theme-classic settings and palette", () => {
             toc: [],
             features: { hasCode: false, hasMath: false, hasMermaid: false, hasImages: false },
             renderVersion: 2,
-            renderMode: "browser-full",
+            renderMode: "edge-fallback",
           },
           stats: { entryId: 7, pv: 10, uv: 4 },
           comments: [],
@@ -990,7 +1009,7 @@ describe("@openrin/theme-classic settings and palette", () => {
             toc: [],
             features: { hasCode: false, hasMath: false, hasMermaid: false, hasImages: false },
             renderVersion: 2,
-            renderMode: "browser-full",
+            renderMode: "edge-fallback",
           },
           stats: { entryId: 9, pv: 0, uv: 0 },
           comments: [],
@@ -1332,7 +1351,7 @@ describe("@openrin/theme-classic settings and palette", () => {
             toc: [],
             features: { hasCode: false, hasMath: false, hasMermaid: false, hasImages: false },
             renderVersion: 2,
-            renderMode: "browser-full",
+            renderMode: "edge-fallback",
           },
           stats: { entryId: 77, pv: 0, uv: 0 },
           comments: [],
@@ -1348,7 +1367,61 @@ describe("@openrin/theme-classic settings and palette", () => {
     expect(entryHtml).toContain('type="password"');
     expect(entryHtml).not.toContain('name="password"');
     expect(entryHtml).toContain('id="rin-toc"');
+    expect(entryHtml).toContain('data-rin-comments-toc-anchor=""');
+    expect(entryHtml).toContain('data-rin-toc-list=""');
     expect(entryHtml).not.toContain('class="rin-prose classic-prose"');
+
+    const aiSite = { ...site, modules: { ...site.modules, "ai-summary": true } };
+    const aiProtectedHtml = await renderHtmlDocument(
+      themeClassic.pages.Entry!({
+        model: {
+          site: aiSite,
+          entry: {
+            ...protectedSummary,
+            contentMd: "",
+            renderedHtml: "",
+            toc: [],
+            features: { hasCode: false, hasMath: false, hasMermaid: false, hasImages: false },
+            renderVersion: 2,
+            renderMode: "edge-fallback",
+          },
+          stats: { entryId: 77, pv: 0, uv: 0 },
+          comments: [],
+        },
+        slots: {},
+        render: { origin: "https://rin.example", pathname: "/post/secret-notes" },
+      }),
+    );
+    expect(aiProtectedHtml).toContain('data-rin-ai-summary=""');
+    expect(aiProtectedHtml).toContain('data-rin-ai-summary-body=""');
+
+    const aiNormalHtml = await renderHtmlDocument(
+      themeClassic.pages.Entry!({
+        model: {
+          site: aiSite,
+          entry: {
+            ...protectedSummary,
+            isProtected: false,
+            aiSummary: "Short summary.",
+            contentMd: "Hello",
+            renderedHtml: "<p>Hello</p>",
+            toc: [],
+            features: { hasCode: false, hasMath: false, hasMermaid: false, hasImages: false },
+            renderVersion: 2,
+            renderMode: "edge-fallback",
+          },
+          stats: { entryId: 77, pv: 0, uv: 0 },
+          comments: [],
+        },
+        slots: {},
+        render: { origin: "https://rin.example", pathname: "/post/secret-notes" },
+      }),
+    );
+    expect(aiNormalHtml).toContain('data-rin-ai-summary-body=""');
+    expect(aiNormalHtml).toContain("Short summary.");
+
+    const pagesLess = readFileSync(new URL("../styles/_pages.less", import.meta.url), "utf-8");
+    expect(pagesLess).toContain(".classic-entry-article > .rin-prose");
   });
 
   test("emits data-header-behavior on <html>, adds entry horizontal padding, and aligns sticky TOC top with article card", async () => {
@@ -1424,6 +1497,15 @@ describe("@openrin/theme-classic settings and palette", () => {
     );
     expect(withDev).toContain('<span class="classic-footer-version"> v1.0.2-dev</span>');
 
+    const withDevSha = await renderHtmlDocument(
+      themeClassic.Layout({
+        site: { ...createTestSite(), appVersion: "1.2.0-dev+57ca06c" },
+        render: { origin: "https://rin.example", pathname: "/" },
+        children: null,
+      }),
+    );
+    expect(withDevSha).toContain('<span class="classic-footer-version"> v1.2.0-dev+57ca06c</span>');
+
     const withPrefixed = await renderHtmlDocument(
       themeClassic.Layout({
         site: { ...createTestSite(), appVersion: "v1.0.2" },
@@ -1441,5 +1523,182 @@ describe("@openrin/theme-classic settings and palette", () => {
       }),
     );
     expect(withoutVersion).not.toContain("classic-footer-version");
+  });
+
+  test("emits multi-size favicon links for non-SVG variants and falls back cleanly for SVG or missing variants", async () => {
+    const render = { origin: "https://rin.example", pathname: "/" };
+
+    const multiSizeSite = {
+      ...createTestSite(),
+      siteFavicon: "https://cdn.example/favicon.webp",
+      siteFaviconVariants: {
+        sm: "https://cdn.example/favicon-32.webp",
+        md: "https://cdn.example/favicon-64.webp",
+        apple: "https://cdn.example/favicon-180.png",
+      },
+    };
+    const multiSizeHtml = await renderHtmlDocument(
+      themeClassic.Layout({ site: multiSizeSite, render, children: null }),
+    );
+    expect(multiSizeHtml).toContain(
+      '<link rel="icon" href="https://cdn.example/favicon-32.webp" sizes="32x32" type="image/webp"/>',
+    );
+    expect(multiSizeHtml).toContain(
+      '<link rel="icon" href="https://cdn.example/favicon-64.webp" sizes="64x64" type="image/webp"/>',
+    );
+    expect(multiSizeHtml).toContain(
+      '<link rel="apple-touch-icon" href="https://cdn.example/favicon-180.png" sizes="180x180"/>',
+    );
+
+    const noAppleVariantSite = {
+      ...createTestSite(),
+      siteFavicon: "https://cdn.example/favicon.png",
+      siteFaviconVariants: {
+        sm: "https://cdn.example/favicon-32.png",
+      },
+    };
+    const noAppleVariantHtml = await renderHtmlDocument(
+      themeClassic.Layout({ site: noAppleVariantSite, render, children: null }),
+    );
+    expect(noAppleVariantHtml).toContain(
+      '<link rel="icon" href="https://cdn.example/favicon-32.png" sizes="32x32" type="image/png"/>',
+    );
+    expect(noAppleVariantHtml).not.toContain('sizes="64x64"');
+    expect(noAppleVariantHtml).toContain(
+      '<link rel="apple-touch-icon" href="https://cdn.example/favicon.png" sizes="180x180"/>',
+    );
+
+    const svgFaviconSite = {
+      ...createTestSite(),
+      siteFavicon: "https://cdn.example/favicon.svg",
+      siteFaviconVariants: {
+        sm: "https://cdn.example/favicon-32.webp",
+        md: "https://cdn.example/favicon-64.webp",
+        apple: "https://cdn.example/favicon-180.png",
+      },
+    };
+    const svgFaviconHtml = await renderHtmlDocument(
+      themeClassic.Layout({ site: svgFaviconSite, render, children: null }),
+    );
+    expect(svgFaviconHtml).toContain(
+      '<link rel="icon" href="https://cdn.example/favicon.svg" type="image/svg+xml"/>',
+    );
+    expect(svgFaviconHtml).toContain(
+      '<link rel="apple-touch-icon" href="https://cdn.example/favicon.svg"/>',
+    );
+    expect(svgFaviconHtml).not.toContain('sizes="32x32"');
+    expect(svgFaviconHtml).not.toContain('sizes="64x64"');
+    expect(svgFaviconHtml).not.toContain('sizes="180x180"');
+
+    const fallbackSite = {
+      ...createTestSite(),
+      siteFavicon: "https://cdn.example/icon.png",
+    };
+    const fallbackHtml = await renderHtmlDocument(
+      themeClassic.Layout({ site: fallbackSite, render, children: null }),
+    );
+    expect(fallbackHtml).toContain(
+      '<link rel="icon" href="https://cdn.example/icon.png" type="image/png"/>',
+    );
+    expect(fallbackHtml).toContain(
+      '<link rel="apple-touch-icon" href="https://cdn.example/icon.png"/>',
+    );
+    expect(fallbackHtml).not.toContain('sizes="32x32"');
+    expect(fallbackHtml).not.toContain('sizes="64x64"');
+    expect(fallbackHtml).not.toContain('sizes="180x180"');
+  });
+
+  test("renders responsive 1x/2x srcset for non-SVG siteAvatar variants and keeps SVG single src", async () => {
+    const render = { origin: "https://rin.example", pathname: "/" };
+
+    const variantAvatarSite = {
+      ...createTestSite(),
+      siteAvatar: "https://cdn.example/avatar.webp",
+      siteAvatarVariants: {
+        sm: "https://cdn.example/avatar-32.webp",
+        md: "https://cdn.example/avatar-64.webp",
+      },
+    };
+    const variantHtml = await renderHtmlDocument(
+      themeClassic.Layout({ site: variantAvatarSite, render, children: null }),
+    );
+    expect(variantHtml).toContain('src="https://cdn.example/avatar-32.webp"');
+    expect(variantHtml).toContain(
+      'srcset="https://cdn.example/avatar-32.webp 1x, https://cdn.example/avatar-64.webp 2x"',
+    );
+    expect(variantHtml).toContain('width="32" height="32"');
+
+    const svgAvatarSite = {
+      ...createTestSite(),
+      siteAvatar: "https://cdn.example/logo.svg",
+      siteAvatarVariants: {
+        sm: "https://cdn.example/avatar-32.webp",
+        md: "https://cdn.example/avatar-64.webp",
+      },
+    };
+    const svgHtml = await renderHtmlDocument(
+      themeClassic.Layout({ site: svgAvatarSite, render, children: null }),
+    );
+    expect(svgHtml).toContain('src="https://cdn.example/logo.svg"');
+    expect(svgHtml).not.toContain("srcset=");
+    expect(svgHtml).toContain('width="32" height="32"');
+  });
+
+  test("omits trapped mobile menu backdrop mask while keeping toggle, outside-click, and Escape close", async () => {
+    const render = { origin: "https://rin.example", pathname: "/" };
+
+    for (const headerLayout of ["classic", "compact"] as const) {
+      const site = createTestSite({ headerLayout });
+      const html = await renderHtmlDocument(
+        themeClassic.Layout({
+          site,
+          render,
+          children: null,
+        }),
+      );
+      expect(html).not.toContain("classic-mobile-backdrop");
+      expect(html).not.toContain("data-classic-menu-backdrop");
+      expect(html).toContain('data-classic-menu-toggle=""');
+      expect(html).toContain('class="classic-mobile-menu classic-shadow"');
+    }
+
+    const less = readClassicLessBundle();
+    expect(less).not.toContain(".classic-mobile-backdrop");
+    expect(less).not.toContain("body:has(.classic-mobile-menu.is-open)");
+
+    expect(BODY_ENHANCE_SCRIPT).not.toContain("data-classic-menu-backdrop");
+    expect(BODY_ENHANCE_SCRIPT).toContain("data-classic-menu-toggle");
+    expect(BODY_ENHANCE_SCRIPT).toContain("!tg.contains(ev.target)&&!menu.contains(ev.target)");
+    expect(BODY_ENHANCE_SCRIPT).toContain('ev.key==="Escape"');
+    expect(() => new Function(BODY_ENHANCE_SCRIPT)).not.toThrow();
+  });
+
+  test("keeps light default #fc466b and wraps dark default accent in :where() so custom accentColor wins in dark mode", async () => {
+    const tokensLess = readFileSync(
+      new URL("../styles/_tokens-base.less", import.meta.url),
+      "utf-8",
+    );
+    expect(tokensLess).toMatch(
+      /:where\(html\.theme-classic\)\s*\{[^}]*--classic-theme:\s*#fc466b;[^}]*--classic-theme-rgb:\s*252 70 107;/,
+    );
+    expect(tokensLess).toMatch(
+      /:where\(html\.theme-classic\.dark\),\s*:where\(html\.theme-classic\[data-color-mode="dark"\]\)\s*\{[^}]*--classic-theme:\s*#ff7491;[^}]*--classic-theme-rgb:\s*255 116 145;/,
+    );
+    // Ensure high-specificity html.theme-classic / &.dark blocks do not override custom accentColor.
+    const darkBlock = tokensLess.match(/&\.dark,\s*&\[data-color-mode="dark"\]\s*\{([^}]*)\}/);
+    expect(darkBlock).not.toBeNull();
+    expect(darkBlock?.[1]).not.toContain("--classic-theme:");
+    expect(darkBlock?.[1]).not.toContain("--classic-theme-rgb:");
+    expect(darkBlock?.[1]).toContain("--rin-accent-foreground: #171717;");
+
+    const customSite = createTestSite({ accentColor: "#336699" });
+    const html = await renderHtmlDocument(
+      themeClassic.Layout({
+        site: customSite,
+        render: { origin: "https://rin.example", pathname: "/" },
+        children: null,
+      }),
+    );
+    expect(html).toContain("html.theme-classic { --classic-theme: #336699;");
   });
 });

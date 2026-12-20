@@ -1,5 +1,6 @@
 import "@openrin/blog-core/events";
 import type { CategorySummaryDTO } from "@openrin/blog-core/contracts";
+import { registerBlogPermissions } from "@openrin/blog-core/rbac";
 import { chunkArray } from "@openrin/db";
 import { defineServerPlugin } from "@openrin/plugin-kernel/server";
 import { registerCategoriesServerErrors } from "./i18n/server-errors.ts";
@@ -9,6 +10,7 @@ import { CATEGORIES_MIGRATIONS } from "./migrations.ts";
 import { categoriesEntriesContributor, categoriesEntryContributor } from "./server/contributors.ts";
 import { loadRawCategories } from "./server/queries.ts";
 
+registerBlogPermissions();
 registerCategoriesServerErrors();
 
 export { CATEGORIES_MIGRATIONS };
@@ -36,23 +38,33 @@ export const categoriesServerPlugin = defineServerPlugin({
       ),
     );
 
-    ctx.on("entry:write-batch", ({ entryId, body, statements, db: reqDb }) => {
+    ctx.on("entry:write-batch", ({ entryId, entrySlug, body, statements, db: reqDb }) => {
       const targetDb = reqDb ?? dbSvc.raw;
       if (body.categoryId === undefined) return;
       if (body.categoryId === null) {
         statements.push(
-          targetDb.prepare("UPDATE entries SET category_id = NULL WHERE id = ?").bind(entryId),
+          entrySlug
+            ? targetDb
+                .prepare("UPDATE entries SET category_id = NULL WHERE slug = ?")
+                .bind(entrySlug)
+            : targetDb.prepare("UPDATE entries SET category_id = NULL WHERE id = ?").bind(entryId),
         );
         return;
       }
       const catId = Number(body.categoryId);
       if (Number.isSafeInteger(catId) && catId > 0) {
         statements.push(
-          targetDb
-            .prepare(
-              "UPDATE entries SET category_id = CASE WHEN EXISTS(SELECT 1 FROM categories WHERE id = ?) THEN ? ELSE NULL END WHERE id = ?",
-            )
-            .bind(catId, catId, entryId),
+          entrySlug
+            ? targetDb
+                .prepare(
+                  "UPDATE entries SET category_id = CASE WHEN EXISTS(SELECT 1 FROM categories WHERE id = ?) THEN ? ELSE NULL END WHERE slug = ?",
+                )
+                .bind(catId, catId, entrySlug)
+            : targetDb
+                .prepare(
+                  "UPDATE entries SET category_id = CASE WHEN EXISTS(SELECT 1 FROM categories WHERE id = ?) THEN ? ELSE NULL END WHERE id = ?",
+                )
+                .bind(catId, catId, entryId),
         );
       }
     });

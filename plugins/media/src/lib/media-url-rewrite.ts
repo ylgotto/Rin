@@ -48,6 +48,9 @@ export async function runMediaUrlRewriteChunk(
 ): Promise<{ done: boolean; updatedCount: number }> {
   const stage: MediaUrlRewriteStage = data.stage ?? "assets";
   const offset = Math.max(0, Math.floor(Number(data.offset ?? 0)));
+  const useKeyset =
+    typeof data.afterId === "number" && Number.isFinite(data.afterId) && data.afterId >= 0;
+  const afterId = useKeyset ? Math.floor(data.afterId!) : undefined;
   let targetHost = normalizeHttpUrl(data.targetHost ?? "");
   if (data.targetHost === undefined) {
     const row = await db
@@ -63,88 +66,69 @@ export async function runMediaUrlRewriteChunk(
   let updatedCount = Number.isFinite(Number(data.updatedCount)) ? Number(data.updatedCount) : 0;
 
   try {
+    const oldHosts = [...oldHostsSet];
+    const rewriteOpts = { targetHost, oldHosts, siteOrigin };
     let nextStage: MediaUrlRewriteStage | null = null;
     let nextOffset = 0;
+    let nextAfterId = 0;
 
-    if (stage === "assets") {
+    if (stage === "assets" || stage === "variants") {
       const res = await runAssetsOrVariantsStage(
         db,
-        "media_assets",
+        stage === "assets" ? "media_assets" : "media_variants",
         offset,
         targetHost,
         oldHostsSet,
+        afterId,
       );
       updatedCount += res.updated;
-      nextStage = res.hasMore ? "assets" : "variants";
-      nextOffset = res.hasMore ? offset + 80 : 0;
-    } else if (stage === "variants") {
-      const res = await runAssetsOrVariantsStage(
-        db,
-        "media_variants",
-        offset,
-        targetHost,
-        oldHostsSet,
-      );
-      updatedCount += res.updated;
-      nextStage = res.hasMore ? "variants" : "light";
-      nextOffset = res.hasMore ? offset + 80 : 0;
+      nextStage = res.hasMore ? stage : stage === "assets" ? "variants" : "light";
+      nextOffset = res.hasMore ? (useKeyset ? 0 : offset + 80) : 0;
+      nextAfterId = res.hasMore ? (res.lastId ?? afterId ?? 0) : 0;
     } else if (stage === "light") {
-      const updated = await runLightStage(db, {
-        targetHost,
-        oldHosts: [...oldHostsSet],
-        siteOrigin,
-      });
-      updatedCount += updated;
+      updatedCount += await runLightStage(db, rewriteOpts);
       nextStage = "moments";
-      nextOffset = 0;
     } else if (stage === "moments") {
-      const res = await runMomentsStage(db, offset, {
-        targetHost,
-        oldHosts: [...oldHostsSet],
-        siteOrigin,
-      });
+      const res = await runMomentsStage(db, offset, rewriteOpts, afterId);
       updatedCount += res.updated;
       nextStage = res.hasMore ? "moments" : "comments";
-      nextOffset = res.hasMore ? offset + 25 : 0;
+      nextOffset = res.hasMore ? (useKeyset ? 0 : offset + 25) : 0;
+      nextAfterId = res.hasMore ? (res.lastId ?? afterId ?? 0) : 0;
     } else if (stage === "comments") {
-      const res = await runCommentsStage(db, offset, {
-        targetHost,
-        oldHosts: [...oldHostsSet],
-        siteOrigin,
-      });
+      const res = await runCommentsStage(db, offset, rewriteOpts, afterId);
       updatedCount += res.updated;
       nextStage = res.hasMore ? "comments" : "entries";
-      nextOffset = res.hasMore ? offset + 40 : 0;
+      nextOffset = res.hasMore ? (useKeyset ? 0 : offset + 40) : 0;
+      nextAfterId = res.hasMore ? (res.lastId ?? afterId ?? 0) : 0;
     } else {
-      const res = await runEntriesStage(db, offset, {
-        targetHost,
-        oldHosts: [...oldHostsSet],
-        siteOrigin,
-      });
+      const res = await runEntriesStage(db, offset, rewriteOpts, afterId);
       updatedCount += res.updated;
       if (res.hasMore) {
         nextStage = "entries";
-        nextOffset = offset + 15;
+        nextOffset = useKeyset ? 0 : offset + 15;
+        nextAfterId = res.lastId ?? afterId ?? 0;
       }
     }
 
     const nowIso = new Date().toISOString();
+    const jobBase: MediaUrlRewriteJobState = {
+      status: nextStage ? "running" : "completed",
+      stage: nextStage ?? "entries",
+      targetHost,
+      updatedCount,
+      startedAt,
+      updatedAt: nowIso,
+      finishedAt: nextStage ? null : nowIso,
+      error: null,
+    };
+    await writeJobState(db, jobBase);
     if (nextStage) {
-      await writeJobState(db, {
-        status: "running",
-        stage: nextStage,
-        targetHost,
-        updatedCount,
-        startedAt,
-        updatedAt: nowIso,
-        finishedAt: null,
-        error: null,
-      });
       await enqueueTask(env, {
         type: MEDIA_URL_REWRITE_TASK,
         data: {
           stage: nextStage,
           offset: nextOffset,
+          afterId: nextAfterId,
           targetHost,
           oldHosts: [...oldHostsSet],
           siteOrigin,
@@ -154,17 +138,6 @@ export async function runMediaUrlRewriteChunk(
       });
       return { done: false, updatedCount };
     }
-
-    await writeJobState(db, {
-      status: "completed",
-      stage: "entries",
-      targetHost,
-      updatedCount,
-      startedAt,
-      updatedAt: nowIso,
-      finishedAt: nowIso,
-      error: null,
-    });
     if (updatedCount > 0) {
       await prepareCacheEpochBumpStatement(db, nowIso).run();
       invalidateMetaSettingCaches(db);

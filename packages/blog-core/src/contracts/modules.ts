@@ -90,6 +90,7 @@ export interface MomentDTO {
   contentMd: string;
   renderedHtml: string;
   media: string[];
+  mediaBlurhashes?: Record<string, string>;
   translations?: MomentTranslationsMap;
   createdAt: string;
   updatedAt: string;
@@ -175,6 +176,7 @@ export const UpdateFriendSchema = v.object({
 export interface SearchHitDTO {
   entryId: number;
   slug: string;
+  path?: string;
   type: "post" | "page";
   locale: SupportedLocale;
   title: string;

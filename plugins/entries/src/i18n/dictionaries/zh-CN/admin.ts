@@ -49,7 +49,7 @@ export const entriesAdmin = {
     staleRendersAction: "重新渲染",
     staleRendersPreparing: "正在加载待更新内容...",
     staleRendersProgress: "正在重新渲染 ({{done}}/{{total}})",
-    staleRendersHint: "正在浏览器中逐篇编译并保存，请保持当前页面打开。",
+    staleRendersHint: "正在服务端批量重新渲染并保存，请保持当前页面打开。",
     staleRendersDone: "已重新渲染 {{count}} 篇内容",
     staleRendersDoneWithErrors: "重新渲染完成：成功 {{completed}}，失败 {{failed}}",
     staleRendersFailed: "重新渲染失败",
@@ -148,6 +148,9 @@ export const entriesAdmin = {
       "支持 Markdown 与原始 HTML/CSS/JS（最多 128 KB），例如：[京ICP备00000000号](https://beian.miit.gov.cn/)",
     pageSize: "每页文章数",
     showUntranslated: "在次要语言列表中展示未翻译文章",
+    postPermalinkFormat: "文章固定链接格式",
+    postPermalinkFormatDesc:
+      "选择文章详情页的 URL 结构。切换后，旧格式链接仍会自动 301 跳转至新地址。",
   },
   adminConfirm: {
     deleteEntryTitle: "删除内容",

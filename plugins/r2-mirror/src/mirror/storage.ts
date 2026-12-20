@@ -6,6 +6,12 @@ import {
 } from "@openrin/contracts";
 import { readSetting, SETTING_KEYS } from "@openrin/core";
 import type { RinEnv } from "@openrin/server";
+import { isR2RateLimitError, putR2WithRetry } from "./r2-retry.ts";
+import {
+  invalidateMirrorStatusCache,
+  readMirrorStatusSnapshot,
+  writeMirrorSummary,
+} from "./status-cache.ts";
 import {
   MANIFEST_KEY,
   MIRROR_DIRTY_KEY,
@@ -13,6 +19,8 @@ import {
   type MirrorManifest,
   PROGRESS_KEY,
 } from "./types.ts";
+
+export { invalidateMirrorStatusCache, readMirrorStatusSnapshot, writeMirrorSummary };
 
 export function resolveMirrorDb(db: D1Database, d1Bookmark?: string): D1Database {
   return d1Bookmark && typeof db.withSession === "function"
@@ -26,9 +34,10 @@ export async function markMirrorDirty(bucket: R2Bucket, reason?: string): Promis
     updatedAt: new Date().toISOString(),
     ...(reason ? { reason } : {}),
   };
-  await bucket.put(MIRROR_DIRTY_KEY, JSON.stringify(payload), {
+  await putR2WithRetry(bucket, MIRROR_DIRTY_KEY, JSON.stringify(payload), {
     httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
   });
+  invalidateMirrorStatusCache(bucket);
 }
 
 export async function clearMirrorDirty(bucket: R2Bucket, startedAt?: string): Promise<void> {
@@ -52,6 +61,7 @@ export async function clearMirrorDirty(bucket: R2Bucket, startedAt?: string): Pr
       }
     }
     await bucket.delete(MIRROR_DIRTY_KEY);
+    invalidateMirrorStatusCache(bucket);
   } catch {
     // Ignore cleanup errors
   }
@@ -73,15 +83,21 @@ export async function purgeCloudflareZoneUrls(
   const zoneId = env.CF_ZONE_ID?.trim();
   const apiToken = env.CF_API_TOKEN?.trim();
   if (!zoneId || !apiToken || urls.length === 0) return 0;
+  const encodedZoneId = encodeURIComponent(zoneId);
   let purged = 0;
   for (let i = 0; i < urls.length; i += 30) {
     const files = urls.slice(i, i + 30);
     try {
-      const res = await fetch(`https://api.cloudflare.com/client/v4/zones/${zoneId}/purge_cache`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ files }),
-      });
+      const res = await fetch(
+        `https://api.cloudflare.com/client/v4/zones/${encodedZoneId}/purge_cache`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ files }),
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+      await res.body?.cancel().catch(() => {});
       if (res.ok) purged += files.length;
     } catch {
       // Best-effort edge purge
@@ -98,10 +114,32 @@ export async function readMirrorManifest(bucket: R2Bucket): Promise<MirrorManife
     if (!Array.isArray(parsed.keys) || typeof parsed.entryKeys !== "object" || !parsed.entryKeys) {
       return null;
     }
+    let pluginKeys: Record<string, string[]> | undefined;
+    if (
+      parsed.pluginKeys &&
+      typeof parsed.pluginKeys === "object" &&
+      !Array.isArray(parsed.pluginKeys)
+    ) {
+      pluginKeys = {};
+      for (const [k, v] of Object.entries(parsed.pluginKeys)) {
+        if (Array.isArray(v)) {
+          pluginKeys[k] = v.filter((item): item is string => typeof item === "string");
+        }
+      }
+    }
+    let hashes: Record<string, string> | undefined;
+    if (parsed.hashes && typeof parsed.hashes === "object" && !Array.isArray(parsed.hashes)) {
+      hashes = {};
+      for (const [k, v] of Object.entries(parsed.hashes)) {
+        if (typeof v === "string") hashes[k] = v;
+      }
+    }
     return {
       epoch: typeof parsed.epoch === "number" ? parsed.epoch : 1,
       keys: parsed.keys.filter((k): k is string => typeof k === "string"),
       entryKeys: parsed.entryKeys as Record<string, string[]>,
+      ...(pluginKeys ? { pluginKeys } : {}),
+      ...(hashes ? { hashes } : {}),
     };
   } catch {
     return null;
@@ -112,9 +150,17 @@ export async function writeMirrorManifest(
   bucket: R2Bucket,
   manifest: MirrorManifest,
 ): Promise<void> {
-  await bucket.put(MANIFEST_KEY, JSON.stringify(manifest), {
-    httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
-  });
+  await Promise.all([
+    putR2WithRetry(bucket, MANIFEST_KEY, JSON.stringify(manifest), {
+      httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+    }),
+    writeMirrorSummary(bucket, {
+      epoch: manifest.epoch,
+      pageCount: manifest.keys.length,
+      updatedAt: new Date().toISOString(),
+    }),
+  ]);
+  invalidateMirrorStatusCache(bucket);
 }
 
 export function createInitialMirrorJob(): MirrorSyncJobDTO {
@@ -137,10 +183,13 @@ export async function writeMirrorSyncProgress(
   bucket: R2Bucket,
   job: MirrorSyncJobDTO,
 ): Promise<void> {
-  await bucket.put(PROGRESS_KEY, JSON.stringify(job), {
+  await putR2WithRetry(bucket, PROGRESS_KEY, JSON.stringify(job), {
     httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
   });
+  invalidateMirrorStatusCache(bucket);
 }
+
+const PROGRESS_THROTTLE_MS = 900;
 
 export async function writeMirrorSyncProgressIfAdvancing(
   bucket: R2Bucket,
@@ -165,15 +214,32 @@ export async function writeMirrorSyncProgressIfAdvancing(
       if (existing.startedAt === next.startedAt) {
         if (existing.status && existing.status !== "running") return;
         if (typeof existing.completed === "number" && existing.completed >= next.completed) return;
+        if (
+          existing.status === "running" &&
+          next.status === "running" &&
+          next.completed < next.total &&
+          typeof existing.updatedAt === "string" &&
+          Date.now() - Date.parse(existing.updatedAt) < PROGRESS_THROTTLE_MS
+        ) {
+          return;
+        }
       }
     } catch {
       // Malformed progress payload can be overwritten safely
     }
   }
-  await bucket.put(PROGRESS_KEY, JSON.stringify(next), {
-    httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
-    ...(etag ? { onlyIf: { etagMatches: etag } } : {}),
-  });
+  try {
+    await bucket.put(PROGRESS_KEY, JSON.stringify(next), {
+      httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+      ...(etag ? { onlyIf: { etagMatches: etag } } : {}),
+    });
+  } catch (err) {
+    if (next.status === "running" && isR2RateLimitError(err)) {
+      return;
+    }
+    throw err;
+  }
+  invalidateMirrorStatusCache(bucket);
 }
 
 const R2_BULK_DELETE_BATCH = 500;

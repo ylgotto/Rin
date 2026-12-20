@@ -1,39 +1,46 @@
-import { canManageEntry } from "@openrin/blog-core";
 import {
-  PatchTranslationRenderSchema,
+  type RerenderStaleEntriesInput,
+  type RerenderStaleEntriesResponse,
+  RerenderStaleEntriesSchema,
   type StaleRenderItemDTO,
   type StaleRendersResponse,
 } from "@openrin/blog-core/contracts";
-import { type InferOutput, type SupportedLocale, v } from "@openrin/contracts";
-import { Router, type RouterContext } from "@openrin/contracts/router";
+import { isMissingTableError } from "@openrin/blog-core/fast-reader";
+import { type SupportedLocale, v } from "@openrin/contracts";
+import { Router } from "@openrin/contracts/router";
 import {
   hasPermission,
   parseCacheEpochFromBatchResult,
   prepareCacheEpochBumpStatement,
 } from "@openrin/core";
-import { findOne, prepUpdate, queryAll, sql } from "@openrin/db";
+import { prepUpdate, queryAll, sql } from "@openrin/db";
 import {
-  detectFeatures,
-  extractPlainText,
-  injectHeadingIdsAndExtractToc,
+  type MarkdownPluginHooks,
   RENDER_VERSION,
-  sanitizeRenderedHtml,
+  renderMarkdownEdgeFallback,
 } from "@openrin/markdown/edge";
 import type { ServerEnv } from "@openrin/server";
-import { resourceCacheScope, setCacheScope } from "@openrin/server/cache-scope";
+import { setCacheScope } from "@openrin/server/cache-scope";
 import { AppError, validationErrorResponse } from "@openrin/server/errors";
-import { parseIdParam } from "@openrin/server/utils";
 
-export function createStaleRendersRouter(): Router<ServerEnv> {
+const DEFAULT_RERENDER_BATCH_SIZE = 10;
+const MIN_RERENDER_BATCH_SIZE = 1;
+const MAX_RERENDER_BATCH_SIZE = 25;
+
+export function assertCanManageEntries(role: Parameters<typeof hasPermission>[0]): void {
+  if (!hasPermission(role, "entries:manage:any") && !hasPermission(role, "entries:manage:own")) {
+    throw new AppError("FORBIDDEN", 403, "entries.insufficientPermission");
+  }
+}
+
+export function createStaleRendersRouter(
+  getMarkdownHooks?: () => MarkdownPluginHooks | undefined,
+): Router<ServerEnv> {
   const app = new Router<ServerEnv>();
+
   app.get("/", async (c) => {
     const user = c.get("user")!;
-    if (
-      !hasPermission(user.role, "entries:manage:any") &&
-      !hasPermission(user.role, "entries:manage:own")
-    ) {
-      throw new AppError("FORBIDDEN", 403, "entries.insufficientPermission");
-    }
+    assertCanManageEntries(user.role);
 
     const rawTargetVersion = Number.parseInt(c.req.query("targetVersion") ?? "", 10);
     const targetVersion =
@@ -42,21 +49,36 @@ export function createStaleRendersRouter(): Router<ServerEnv> {
         : RENDER_VERSION;
 
     const summaryOnly = c.req.query("summaryOnly") === "1" || c.req.query("summaryOnly") === "true";
-    const rawLimit = Number.parseInt(c.req.query("limit") ?? "", 10);
-    const rawOffset = Number.parseInt(c.req.query("offset") ?? "", 10);
-    const limit = summaryOnly
-      ? Number.isFinite(rawLimit) && rawLimit > 0
-        ? Math.min(rawLimit, 500)
-        : null
-      : Number.isFinite(rawLimit) && rawLimit > 0
-        ? Math.min(rawLimit, 100)
-        : 50;
-    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
-    const limitClause = limit !== null ? sql` LIMIT ${limit} OFFSET ${offset}` : sql``;
-
     const db = c.get("db");
     const isAny = hasPermission(user.role, "entries:manage:any");
+
+    if (summaryOnly) {
+      const aggQuery = isAny
+        ? sql`SELECT COUNT(*) AS cnt, MIN(render_version) AS min_ver FROM entry_translations WHERE render_version < ${targetVersion}`
+        : sql`SELECT COUNT(*) AS cnt, MIN(t.render_version) AS min_ver FROM entry_translations t INNER JOIN entries e ON t.entry_id = e.id WHERE t.render_version < ${targetVersion} AND e.author_id = ${user.id}`;
+      const aggRows = await queryAll<{ cnt: number; min_ver: number | null }>(db, aggQuery);
+      const count = Number(aggRows[0]?.cnt ?? 0);
+      const minVer =
+        count > 0 && aggRows[0]?.min_ver !== null && aggRows[0]?.min_ver !== undefined
+          ? Number(aggRows[0].min_ver)
+          : null;
+      return c.json({
+        items: [],
+        currentRenderVersion: targetVersion,
+        outdatedCount: count,
+        minCachedVersion: minVer,
+      } satisfies StaleRendersResponse);
+    }
+
+    const rawLimit = Number.parseInt(c.req.query("limit") ?? "", 10);
+    const rawOffset = Number.parseInt(c.req.query("offset") ?? "", 10);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 50;
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+    const limitClause = sql` LIMIT ${limit} OFFSET ${offset}`;
+
     const authorFilter = isAny ? sql`` : sql` AND e.author_id = ${user.id}`;
+    const cols = sql`e.id AS entry_id, e.slug, t.locale, t.title, t.content_md, t.render_version, t.render_mode`;
+    const fromJoin = sql`FROM entry_translations t INNER JOIN entries e ON t.entry_id = e.id`;
     const rows = await queryAll<{
       entry_id: number;
       slug: string;
@@ -67,9 +89,7 @@ export function createStaleRendersRouter(): Router<ServerEnv> {
       render_mode: string;
     }>(
       db,
-      summaryOnly
-        ? sql`SELECT e.id AS entry_id, e.slug, t.locale, t.title, t.render_version, t.render_mode FROM entry_translations t INNER JOIN entries e ON t.entry_id = e.id WHERE t.render_mode = 'edge-fallback'${authorFilter} UNION SELECT e.id AS entry_id, e.slug, t.locale, t.title, t.render_version, t.render_mode FROM entry_translations t INNER JOIN entries e ON t.entry_id = e.id WHERE t.render_version < ${targetVersion}${authorFilter}${limitClause}`
-        : sql`SELECT e.id AS entry_id, e.slug, t.locale, t.title, t.content_md, t.render_version, t.render_mode FROM entry_translations t INNER JOIN entries e ON t.entry_id = e.id WHERE t.render_mode = 'edge-fallback'${authorFilter} UNION SELECT e.id AS entry_id, e.slug, t.locale, t.title, t.content_md, t.render_version, t.render_mode FROM entry_translations t INNER JOIN entries e ON t.entry_id = e.id WHERE t.render_version < ${targetVersion}${authorFilter}${limitClause}`,
+      sql`SELECT ${cols} ${fromJoin} WHERE t.render_version < ${targetVersion}${authorFilter} ORDER BY e.id ASC, t.locale ASC${limitClause}`,
     );
 
     const items: StaleRenderItemDTO[] = rows.map((r) => ({
@@ -77,81 +97,184 @@ export function createStaleRendersRouter(): Router<ServerEnv> {
       slug: r.slug,
       locale: r.locale as SupportedLocale,
       title: r.title,
-      contentMd: summaryOnly ? "" : (r.content_md ?? ""),
+      contentMd: r.content_md ?? "",
       renderVersion: r.render_version,
       renderMode: r.render_mode as StaleRenderItemDTO["renderMode"],
     }));
 
-    const outdatedItems = items.filter((item) => item.renderVersion < targetVersion);
     const payload: StaleRendersResponse = {
       items,
       currentRenderVersion: targetVersion,
-      outdatedCount: outdatedItems.length,
-      fallbackCount: items.filter((item) => item.renderMode === "edge-fallback").length,
-      minCachedVersion:
-        outdatedItems.length > 0 ? Math.min(...outdatedItems.map((i) => i.renderVersion)) : null,
+      outdatedCount: items.length,
+      minCachedVersion: items.length > 0 ? Math.min(...items.map((i) => i.renderVersion)) : null,
     };
 
     return c.json(payload);
   });
-  return app;
-}
 
-export async function handlePatchTranslationRender(c: RouterContext<ServerEnv>): Promise<Response> {
-  let rawBody: unknown;
-  try {
-    rawBody = await c.req.json();
-  } catch {
-    return validationErrorResponse(c, "entries.invalidRenderPayload", [
-      { message: "Invalid JSON body" },
-    ]);
-  }
-  const parsed = v.safeParse(PatchTranslationRenderSchema, rawBody);
-  if (!parsed.success) {
-    return validationErrorResponse(c, "entries.invalidRenderPayload", parsed.issues);
-  }
-  const input: InferOutput<typeof PatchTranslationRenderSchema> = parsed.output;
-  const user = c.get("user")!;
-  const id = parseIdParam(c, "id", "entries.invalidId");
-  const locale = c.req.param("locale");
+  app.post("/rerender", async (c) => {
+    const user = c.get("user")!;
+    assertCanManageEntries(user.role);
 
-  const db = c.get("db");
-  const entryRow = await findOne(db, "entries", { id });
-  if (!entryRow) {
-    throw new AppError("NOT_FOUND", 404, "entries.notFound");
-  }
-  if (!canManageEntry(user, entryRow.author_id)) {
-    throw new AppError("FORBIDDEN", 403, "entries.notOwner");
-  }
+    let rawBody: unknown = {};
+    try {
+      const text = await c.req.text();
+      if (text.trim().length > 0) {
+        rawBody = JSON.parse(text);
+      }
+    } catch {
+      return validationErrorResponse(c, "entries.invalidRenderPayload", [
+        { message: "Invalid JSON body" },
+      ]);
+    }
+    const parsed = v.safeParse(RerenderStaleEntriesSchema, rawBody);
+    if (!parsed.success) {
+      return validationErrorResponse(c, "entries.invalidRenderPayload", parsed.issues);
+    }
+    const input: RerenderStaleEntriesInput = parsed.output;
+    const batchSize =
+      input.batchSize !== undefined && Number.isFinite(input.batchSize)
+        ? Math.min(
+            MAX_RERENDER_BATCH_SIZE,
+            Math.max(MIN_RERENDER_BATCH_SIZE, Math.trunc(input.batchSize)),
+          )
+        : DEFAULT_RERENDER_BATCH_SIZE;
+    const targetVersion =
+      input.targetVersion !== undefined &&
+      Number.isFinite(input.targetVersion) &&
+      input.targetVersion >= 1
+        ? Math.min(Math.trunc(input.targetVersion), 10000)
+        : RENDER_VERSION;
 
-  const clean = await sanitizeRenderedHtml(input.renderedHtml, { allowStyleBlocks: true });
-  const { html, toc: extractedToc } = injectHeadingIdsAndExtractToc(clean);
-  const plainText = extractPlainText(html);
-  const toc = input.toc && input.toc.length > 0 ? input.toc : extractedToc;
-  const features = input.features ?? detectFeatures("", html);
-
-  const nowIso = new Date().toISOString();
-  const results = await db.batch([
-    prepUpdate(
+    const db = c.get("db");
+    const isAny = hasPermission(user.role, "entries:manage:any");
+    const authorFilter = isAny ? sql`` : sql` AND e.author_id = ${user.id}`;
+    const rows = await queryAll<{
+      translation_id: number;
+      entry_id: number;
+      locale: string;
+      content_md: string;
+    }>(
       db,
-      "entry_translations",
-      {
-        rendered_html: html,
-        toc_json: JSON.stringify(toc),
-        features_json: JSON.stringify(features),
-        render_version: input.renderVersion,
-        render_mode: input.renderMode,
-        plain_text: plainText,
-        updated_at: nowIso,
-      },
-      { entry_id: id, locale },
-    ),
-    prepareCacheEpochBumpStatement(db, nowIso),
-  ]);
+      isAny
+        ? sql`SELECT t.id AS translation_id, t.entry_id, t.locale, t.content_md FROM entry_translations t WHERE t.render_version < ${targetVersion} ORDER BY t.entry_id ASC, t.locale ASC LIMIT ${batchSize}`
+        : sql`SELECT t.id AS translation_id, e.id AS entry_id, t.locale, t.content_md FROM entry_translations t INNER JOIN entries e ON t.entry_id = e.id WHERE t.render_version < ${targetVersion}${authorFilter} ORDER BY e.id ASC, t.locale ASC LIMIT ${batchSize}`,
+    );
 
-  const cacheEpoch = parseCacheEpochFromBatchResult(
-    results[1] as D1Result<{ value_json?: string }>,
-  );
-  setCacheScope(c, entryRow.status === "published" ? resourceCacheScope("entry", id) : "none");
-  return c.json({ ok: true, cacheEpoch });
+    const nowIso = new Date().toISOString();
+    const markdownHooks = getMarkdownHooks?.();
+    const updateStmts: D1PreparedStatement[] = [];
+    const ftsRows: Array<{
+      translationId: number;
+      entryId: number;
+      locale: string;
+      plainText: string;
+    }> = [];
+    let processed = 0;
+    let failed = 0;
+
+    for (const row of rows) {
+      try {
+        const compiled = await renderMarkdownEdgeFallback(row.content_md, {
+          ...markdownHooks,
+          allowStyleBlocks: true,
+        });
+        updateStmts.push(
+          prepUpdate(
+            db,
+            "entry_translations",
+            {
+              rendered_html: compiled.renderedHtml,
+              toc_json: JSON.stringify(compiled.toc),
+              features_json: JSON.stringify(compiled.features),
+              render_version: compiled.renderVersion,
+              render_mode: compiled.renderMode,
+              plain_text: compiled.plainText,
+              updated_at: nowIso,
+            },
+            { entry_id: row.entry_id, locale: row.locale },
+          ),
+        );
+        if (compiled.plainText) {
+          ftsRows.push({
+            translationId: row.translation_id,
+            entryId: row.entry_id,
+            locale: row.locale,
+            plainText: compiled.plainText,
+          });
+        }
+        processed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+
+    const remainingStmt = isAny
+      ? db
+          .prepare("SELECT COUNT(*) AS count FROM entry_translations t WHERE t.render_version < ?")
+          .bind(targetVersion)
+      : db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM entry_translations t INNER JOIN entries e ON t.entry_id = e.id WHERE t.render_version < ? AND e.author_id = ?",
+          )
+          .bind(targetVersion, user.id);
+
+    let cacheEpoch: number | undefined;
+    let remaining = 0;
+    if (processed > 0) {
+      const epochIdx = updateStmts.length;
+      updateStmts.push(prepareCacheEpochBumpStatement(db, nowIso));
+      updateStmts.push(remainingStmt);
+      const results = await db.batch(updateStmts);
+      cacheEpoch = parseCacheEpochFromBatchResult(
+        results[epochIdx] as D1Result<{ value_json?: string }>,
+      );
+      const remRows = (results[epochIdx + 1]?.results ?? []) as Array<{ count?: number }>;
+      remaining = Number(remRows[0]?.count ?? 0);
+      if (ftsRows.length > 0) {
+        try {
+          const ftsResults = await db.batch(
+            ftsRows.map((item) =>
+              db
+                .prepare("UPDATE entries_fts SET plain_text = ? WHERE rowid = ?")
+                .bind(item.plainText, item.translationId),
+            ),
+          );
+          const fallbackStmts: D1PreparedStatement[] = [];
+          for (let i = 0; i < ftsRows.length; i++) {
+            if ((ftsResults[i]?.meta?.changes ?? 0) === 0) {
+              const item = ftsRows[i]!;
+              fallbackStmts.push(
+                db
+                  .prepare(
+                    "UPDATE entries_fts SET plain_text = ? WHERE entry_id = ? AND locale = ?",
+                  )
+                  .bind(item.plainText, item.entryId, item.locale),
+              );
+            }
+          }
+          if (fallbackStmts.length > 0) {
+            await db.batch(fallbackStmts);
+          }
+        } catch (err) {
+          if (!isMissingTableError(err)) throw err;
+        }
+      }
+    } else {
+      const remRow = await remainingStmt.first<{ count?: number }>();
+      remaining = Number(remRow?.count ?? 0);
+    }
+
+    setCacheScope(c, processed > 0 ? "all" : "none");
+    const payload: RerenderStaleEntriesResponse = {
+      processed,
+      failed,
+      remaining,
+      currentRenderVersion: targetVersion,
+      ...(cacheEpoch !== undefined ? { cacheEpoch } : {}),
+    };
+    return c.json(payload);
+  });
+
+  return app;
 }

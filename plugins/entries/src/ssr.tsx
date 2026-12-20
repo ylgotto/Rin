@@ -1,10 +1,16 @@
 /** @jsxImportSource @openrin/jsx */
 
-import type { EntrySummaryDTO } from "@openrin/blog-core/contracts";
+import {
+  buildEntryPath,
+  type EntrySummaryDTO,
+  getPostPermalinkFormatFromSite,
+  matchEntryPermalinkPath,
+} from "@openrin/blog-core/contracts";
 import {
   type FastBatchContributor,
   fetchEntryPageFast,
   fetchPublishedEntriesBatchFast,
+  isMissingTableError,
 } from "@openrin/blog-core/fast-reader";
 import type {
   ArchivePageViewModel,
@@ -12,14 +18,37 @@ import type {
   EntryPageViewModel,
 } from "@openrin/blog-core/theme";
 import type { PublicSiteConfig, SupportedLocale } from "@openrin/contracts/lite";
+import { buildLocalizedPath } from "@openrin/i18n/routing";
 import { defineSsrPlugin, type SsrRegistryService } from "@openrin/plugin-kernel/ssr";
 import type { RinTheme, ThemeBaseSlots, ThemeSiteViewModel } from "@openrin/theme-sdk";
 import { registerEntriesPublicI18n } from "./i18n/public.ts";
 
 registerEntriesPublicI18n();
 
+function isMissingTableOrViewError(err: unknown): boolean {
+  if (isMissingTableError(err)) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /no such view/i.test(msg);
+}
+
 const PAGE_PATH_RE = /^\/page\/([1-9]\d{0,4})$/;
-const DETAIL_PATH_RE = /^\/(?:(post)\/)?([^/]+)$/;
+
+function entriesNeedBlurHashEnhancer(
+  entries: readonly EntrySummaryDTO[],
+  site: Record<string, unknown>,
+): boolean {
+  if (site.blurhashEnabled === false) return false;
+  return entries.some(
+    (entry) => Boolean(entry.coverBlurhash) || Boolean(entry.coverImage?.includes("#blurhash=")),
+  );
+}
+
+function encodeLocationPath(path: string): string {
+  return path
+    .split("/")
+    .map((seg, i) => (i === 0 ? "" : encodeURIComponent(seg)))
+    .join("/");
+}
 
 interface HomePageData {
   readonly entries: EntrySummaryDTO[];
@@ -84,14 +113,17 @@ export const entriesSsrPlugin = defineSsrPlugin({
           return m ? { page: m[1]! } : null;
         },
         async load(matchCtx, params) {
-          const preloadedSite = (matchCtx.preloadedSite ?? {}) as unknown as PublicSiteConfig;
+          const preloadedSite = matchCtx.preloadedSite as unknown as PublicSiteConfig | undefined;
+          const siteHint = (matchCtx.siteHint ?? matchCtx.preloadedSite) as unknown as
+            | PublicSiteConfig
+            | undefined;
           const rawPage = params.page
             ? Number(params.page)
             : Number(matchCtx.url.searchParams.get("page"));
           const page = Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : 1;
-          const pageSize = preloadedSite.pageSize ?? 10;
+          const pageSize = siteHint?.pageSize ?? 10;
           const locale = (matchCtx.locale ??
-            preloadedSite.i18n?.defaultLocale ??
+            siteHint?.i18n?.defaultLocale ??
             "en") as SupportedLocale;
           const contributors = (matchCtx.getBatchContributors?.("entries") ??
             []) as FastBatchContributor[];
@@ -112,6 +144,7 @@ export const entriesSsrPlugin = defineSsrPlugin({
             site: batch.site as unknown as Record<string, unknown>,
           };
         },
+        needsEnhancer: (data, site) => entriesNeedBlurHashEnhancer(data.entries, site),
         render({ data, theme, site, render, slots }) {
           return (theme as unknown as RinTheme).pages.Home?.({
             model: { site: site as unknown as ThemeSiteViewModel, ...data },
@@ -129,9 +162,12 @@ export const entriesSsrPlugin = defineSsrPlugin({
         mode: "archive",
         match: (path) => (path === "/archive" ? {} : null),
         async load(matchCtx) {
-          const preloadedSite = (matchCtx.preloadedSite ?? {}) as unknown as PublicSiteConfig;
+          const preloadedSite = matchCtx.preloadedSite as unknown as PublicSiteConfig | undefined;
+          const siteHint = (matchCtx.siteHint ?? matchCtx.preloadedSite) as unknown as
+            | PublicSiteConfig
+            | undefined;
           const locale = (matchCtx.locale ??
-            preloadedSite.i18n?.defaultLocale ??
+            siteHint?.i18n?.defaultLocale ??
             "en") as SupportedLocale;
           const contributors = (matchCtx.getBatchContributors?.("entries") ??
             []) as FastBatchContributor[];
@@ -175,41 +211,67 @@ export const entriesSsrPlugin = defineSsrPlugin({
         mode: "entry",
         slots: ["entry:meta", "entry:before-content", "entry:after-prose", "entry:after-content"],
         match: (path) => {
-          const m = path.match(DETAIL_PATH_RE);
-          if (!m?.[2]) return null;
-          return { type: m[1] === "post" ? "post" : "page", rawSlug: m[2] };
+          const matched = matchEntryPermalinkPath(path);
+          if (!matched) return null;
+          return {
+            type: matched.type,
+            lookup: matched.lookup,
+            decodedPath: matched.decodedPath,
+          };
         },
         async load(matchCtx, params) {
-          let slug: string;
-          try {
-            slug = decodeURIComponent(params.rawSlug ?? "");
-          } catch {
-            return null;
-          }
-          if (!slug) return null;
+          const lookup = params.lookup ?? "";
+          if (!lookup) return null;
 
           const db = matchCtx.db as unknown as D1Database | undefined;
           if (!db || typeof db.batch !== "function") return null;
 
-          const preloadedSite = (matchCtx.preloadedSite ?? {}) as unknown as PublicSiteConfig;
+          const preloadedSite = matchCtx.preloadedSite as unknown as PublicSiteConfig | undefined;
+          const siteHint = (matchCtx.siteHint ?? matchCtx.preloadedSite) as unknown as
+            | PublicSiteConfig
+            | undefined;
           const expectedType = params.type === "post" ? "post" : "page";
           const locale = (matchCtx.locale ??
-            preloadedSite.i18n?.defaultLocale ??
+            siteHint?.i18n?.defaultLocale ??
             "en") as SupportedLocale;
           const contributors = (matchCtx.getBatchContributors?.("entry") ??
             []) as FastBatchContributor[];
 
-          const batch = await fetchEntryPageFast(db, slug, preloadedSite, {
+          const batch = await fetchEntryPageFast(db, lookup, preloadedSite, {
             type: expectedType,
             contributors,
+            includeContentMd: false,
+            locale,
           });
           const built = batch.buildEntry(locale);
           if (!built || built.entry.type !== expectedType) {
             return null;
           }
           const defaultLocale = (batch.site.i18n?.defaultLocale ??
-            preloadedSite.i18n?.defaultLocale ??
+            siteHint?.i18n?.defaultLocale ??
             "en") as SupportedLocale;
+          if (built.entry.type === "post") {
+            const canonicalPath = buildEntryPath(
+              built.entry,
+              getPostPermalinkFormatFromSite(batch.site),
+            );
+            if (params.decodedPath && params.decodedPath !== canonicalPath) {
+              const localizedTarget = buildLocalizedPath(canonicalPath, locale, defaultLocale);
+              return {
+                data: built,
+                site: batch.site as unknown as Record<string, unknown>,
+                rawResponse: {
+                  body: "",
+                  contentType: "text/plain; charset=utf-8",
+                  status: 301,
+                  cacheControl: "public, max-age=300",
+                  headers: {
+                    Location: `${encodeLocationPath(localizedTarget)}${matchCtx.url.search}`,
+                  },
+                },
+              };
+            }
+          }
           return {
             data: built,
             site: batch.site as unknown as Record<string, unknown>,
@@ -234,6 +296,7 @@ export const entriesSsrPlugin = defineSsrPlugin({
                 data-rin-prose-enhance=""
                 data-copy-label={t("entry.copyCode")}
                 data-copied-label={t("entry.copiedCode")}
+                data-expand-table-label={t("entry.expandTable")}
               />,
             );
             return true;
@@ -246,23 +309,26 @@ export const entriesSsrPlugin = defineSsrPlugin({
           const hasMermaid =
             entry.features.hasMermaid || entry.renderedHtml.includes('data-language="mermaid"');
           const hasImages = entry.features.hasImages || entry.renderedHtml.includes("<img");
+          const hasTables = entry.renderedHtml.includes("<table");
 
-          if (hasCode || hasMath || hasMermaid || hasImages) {
+          if (hasCode || hasMath || hasMermaid || hasImages || hasTables) {
             bodyEndNodes.push(
               <div
                 hidden
                 data-rin-prose-enhance=""
                 data-copy-label={t("entry.copyCode")}
                 data-copied-label={t("entry.copiedCode")}
+                data-expand-table-label={t("entry.expandTable")}
                 data-has-code={hasCode}
                 data-has-math={hasMath}
                 data-has-mermaid={hasMermaid}
                 data-has-images={hasImages}
+                data-has-tables={hasTables}
               />,
             );
           }
 
-          return hasCode || hasMath || hasMermaid || hasImages;
+          return hasCode || hasMath || hasMermaid || hasImages || hasTables;
         },
         render({ data, theme, site, render, slots }) {
           const t = theme as unknown as RinTheme;
@@ -293,14 +359,23 @@ export const entriesSsrPlugin = defineSsrPlugin({
         async render({ db }) {
           try {
             if (!db) return `<span class="rin-live-stats" data-count="0">0</span>`;
-            const row = await db
-              .prepare(
-                "SELECT COUNT(*) AS count FROM entries WHERE status = 'published' AND listed = 1",
-              )
-              .first<{ count?: number }>();
+            let row: { count?: number } | null;
+            try {
+              row = await db
+                .prepare("SELECT COUNT(*) AS count FROM v_public_listed_entries")
+                .first<{ count?: number }>();
+            } catch (err) {
+              if (!isMissingTableOrViewError(err)) throw err;
+              row = await db
+                .prepare(
+                  "SELECT COUNT(*) AS count FROM entries WHERE status = 'published' AND listed = 1 AND (published_at IS NULL OR published_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                )
+                .first<{ count?: number }>();
+            }
             const count = Number(row?.count ?? 0);
             return `<span class="rin-live-stats" data-count="${count}">${count}</span>`;
-          } catch {
+          } catch (err) {
+            if (!isMissingTableOrViewError(err)) throw err;
             return `<span class="rin-live-stats" data-count="0">0</span>`;
           }
         },

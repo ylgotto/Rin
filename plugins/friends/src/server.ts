@@ -1,4 +1,5 @@
 import "@openrin/blog-core/events";
+import { registerBlogPermissions } from "@openrin/blog-core/rbac";
 import type { ResourceRuntimeService } from "@openrin/edge-core/resources";
 import { type AdminSettingsSection, defineServerPlugin } from "@openrin/plugin-kernel/server";
 import type { TurnstileService } from "@openrin/plugin-turnstile/server";
@@ -11,6 +12,7 @@ import { FRIEND_NOTIFICATION_EVENTS } from "./server/notification-events.ts";
 import { friendsLinksResourceSpec } from "./server/resource-schema.ts";
 import { friendsSettingsSection } from "./server/settings.ts";
 
+registerBlogPermissions();
 registerFriendsServerErrors();
 
 export { FRIENDS_MIGRATIONS };
@@ -24,6 +26,20 @@ function extractSelfHost(rawOrigin: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function parseAvatarQueuePayload(data: Record<string, unknown>) {
+  const rawIds = Array.isArray(data.ids) ? data.ids : [];
+  const ids = rawIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
+  if (ids.length === 0) return null;
+  return {
+    ids,
+    selfOrigin: typeof data.selfOrigin === "string" ? data.selfOrigin : "",
+    uploaderId:
+      typeof data.uploaderId === "number" && Number.isInteger(data.uploaderId)
+        ? data.uploaderId
+        : null,
+  };
 }
 
 export const friendsServerPlugin = defineServerPlugin({
@@ -100,24 +116,34 @@ export const friendsServerPlugin = defineServerPlugin({
       const queue = qCtx.require("queue");
       qCtx.onDispose(
         queue.register("friends:localize-avatars", async (data, taskCtx) => {
-          const rawIds = Array.isArray(data.ids) ? data.ids : [];
-          const ids = rawIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
-          if (ids.length === 0) return;
-          const selfOrigin = typeof data.selfOrigin === "string" ? data.selfOrigin : "";
-          const uploaderId =
-            typeof data.uploaderId === "number" && Number.isInteger(data.uploaderId)
-              ? data.uploaderId
-              : null;
+          const payload = parseAvatarQueuePayload(data);
+          if (!payload) return;
           const { localizeFriendAvatarsByIds } = await import("./server/friends-avatars.ts");
           await localizeFriendAvatarsByIds(
             {
               db: taskCtx.db as unknown as D1Database,
               env: taskCtx.env as unknown as RinEnv,
-              selfOrigin,
-              uploaderId,
+              selfOrigin: payload.selfOrigin,
+              uploaderId: payload.uploaderId,
             },
-            ids,
+            payload.ids,
             { emit: ctx.emit },
+          );
+        }),
+      );
+      qCtx.onDispose(
+        queue.register("friends:recompress-avatars", async (data, taskCtx) => {
+          const payload = parseAvatarQueuePayload(data);
+          if (!payload) return;
+          const { recompressFriendAvatarsByIds } = await import("./server/friends-recompress.ts");
+          await recompressFriendAvatarsByIds(
+            {
+              db: taskCtx.db as unknown as D1Database,
+              env: taskCtx.env as unknown as RinEnv,
+              selfOrigin: payload.selfOrigin,
+              uploaderId: payload.uploaderId,
+            },
+            { ids: payload.ids, force: data.force === true, allowQueue: false, emit: ctx.emit },
           );
         }),
       );

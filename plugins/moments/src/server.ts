@@ -1,12 +1,13 @@
 import "@openrin/blog-core/events";
+import { registerBlogPermissions } from "@openrin/blog-core/rbac";
 import { prepareCacheEpochBumpStatement } from "@openrin/core";
-import { renderMarkdownEdgeFallback } from "@openrin/markdown/edge";
 import { defineServerPlugin } from "@openrin/plugin-kernel/server";
 import { registerMcpToolList } from "@openrin/server/mcp-helpers";
 import { registerMomentsServerErrors } from "./i18n/server-errors.ts";
 import { MOMENTS_MIGRATIONS } from "./migrations.ts";
 import { MOMENTS_MCP_TOOLS } from "./server/mcp-tools.ts";
 
+registerBlogPermissions();
 registerMomentsServerErrors();
 
 export { MOMENTS_MIGRATIONS };
@@ -45,6 +46,7 @@ export const momentsServerPlugin = defineServerPlugin({
             .first<{ id: number; content_md: string; translations_json: string }>();
           if (!row) return;
 
+          const { renderMarkdownEdgeFallback } = await import("@openrin/markdown/edge");
           const compiled = await renderMarkdownEdgeFallback(row.content_md);
           let nextTranslationsJson = row.translations_json || "{}";
           try {

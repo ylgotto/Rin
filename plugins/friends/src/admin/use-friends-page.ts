@@ -5,6 +5,7 @@ import {
   useBatchSelection,
   useCachedList,
 } from "@openrin/admin-runtime";
+import { useAdminPaginatedList } from "@openrin/blog-admin";
 import type { FriendDTO, FriendStatus } from "@openrin/blog-core/contracts";
 import { toast } from "@openrin/ui";
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
@@ -15,7 +16,7 @@ import {
   isExternalAvatarUrl,
   useFriendsActions,
 } from "./use-friends-actions.ts";
-import { useFriendsReorder } from "./use-friends-reorder.ts";
+import { computeFriendPage, useFriendsReorder } from "./use-friends-reorder.ts";
 
 export const ADMIN_FRIENDS_PAGE_SIZE = 20;
 
@@ -40,6 +41,8 @@ export function useFriendsPage() {
 
   const checking = ref(false);
   const localizingAvatars = ref(false);
+  const compressingAvatars = ref(false);
+  const compressProgress = ref<{ done: number; total: number } | null>(null);
   const savingFriend = ref(false);
   const dialogOpen = ref(false);
   const editingFriendId = ref<number | null>(null);
@@ -55,6 +58,9 @@ export function useFriendsPage() {
   const noticeDialogOpen = ref(false);
   const noticeMd = ref("");
   const savingNotice = ref(false);
+
+  const moveDialogOpen = ref(false);
+  const movingFriendId = ref<number | null>(null);
 
   const cachedSettings = coreApi.peekAdminSettings();
   const hostedAvatarPrefixes = ref<string[]>(extractHostedAvatarPrefixes(cachedSettings));
@@ -78,21 +84,12 @@ export function useFriendsPage() {
     errorMessage: () => t("adminFriends.loadFailed"),
   });
 
-  const page = ref(1);
-  const totalPages = computed(() =>
-    Math.max(1, Math.ceil(items.value.length / ADMIN_FRIENDS_PAGE_SIZE)),
-  );
-  const pagedItems = computed(() => {
-    const start = (page.value - 1) * ADMIN_FRIENDS_PAGE_SIZE;
-    return items.value.slice(start, start + ADMIN_FRIENDS_PAGE_SIZE);
+  let clearSelection: () => void = () => {};
+  const { page, totalPages, pagedItems, goToPage } = useAdminPaginatedList<FriendDTO>({
+    pageSize: ADMIN_FRIENDS_PAGE_SIZE,
+    sourceItems: items,
+    onPageChange: () => clearSelection(),
   });
-
-  watch(
-    () => items.value.length,
-    () => {
-      if (page.value > totalPages.value) page.value = totalPages.value;
-    },
-  );
 
   watch(
     [highlightedId, () => items.value.length],
@@ -111,15 +108,13 @@ export function useFriendsPage() {
   );
 
   const batch = useBatchSelection(pagedItems, {
-    isBusy: () => checking.value || localizingAvatars.value || reorder.reordering.value,
+    isBusy: () =>
+      checking.value ||
+      localizingAvatars.value ||
+      compressingAvatars.value ||
+      reorder.reordering.value,
   });
-
-  function goToPage(nextPage: number) {
-    const clamped = Math.max(1, Math.min(totalPages.value, Math.floor(nextPage)));
-    if (clamped === page.value) return;
-    page.value = clamped;
-    batch.clearSelection();
-  }
+  clearSelection = batch.clearSelection;
   const reorder = useFriendsReorder({
     t,
     items,
@@ -139,27 +134,20 @@ export function useFriendsPage() {
 
   onMounted(() => load());
 
-  function openCreateDialog() {
-    editingFriendId.value = null;
-    form.name = "";
-    form.siteUrl = "";
-    form.avatarUrl = "";
-    form.rssUrl = "";
-    form.description = "";
-    form.status = "approved";
+  const resetForm = (target?: FriendDTO) => {
+    editingFriendId.value = target?.id ?? null;
+    Object.assign(form, {
+      name: target?.name ?? "",
+      siteUrl: target?.siteUrl ?? "",
+      avatarUrl: target?.avatarUrl ?? "",
+      rssUrl: target?.rssUrl ?? "",
+      description: target?.description ?? "",
+      status: target?.status ?? "approved",
+    });
     dialogOpen.value = true;
-  }
-
-  function openEditDialog(f: FriendDTO) {
-    editingFriendId.value = f.id;
-    form.name = f.name;
-    form.siteUrl = f.siteUrl;
-    form.avatarUrl = f.avatarUrl;
-    form.rssUrl = f.rssUrl ?? "";
-    form.description = f.description;
-    form.status = f.status;
-    dialogOpen.value = true;
-  }
+  };
+  const openCreateDialog = () => resetForm();
+  const openEditDialog = (f: FriendDTO) => resetForm(f);
 
   async function saveFriend() {
     if (savingFriend.value) return;
@@ -231,13 +219,60 @@ export function useFriendsPage() {
     }
   }
 
+  const movingFriendIndex = computed(() =>
+    movingFriendId.value === null
+      ? -1
+      : items.value.findIndex((item) => item.id === movingFriendId.value),
+  );
+  const movingFriend = computed(() =>
+    movingFriendIndex.value === -1 ? null : (items.value[movingFriendIndex.value] ?? null),
+  );
+  const movingFriendPosition = computed(() =>
+    movingFriendIndex.value === -1 ? 1 : movingFriendIndex.value + 1,
+  );
+
+  function openMoveDialog(f: FriendDTO) {
+    movingFriendId.value = f.id;
+    moveDialogOpen.value = true;
+  }
+
+  async function moveFriendToIndex(f: FriendDTO, toIndex: number): Promise<boolean> {
+    const fromIndex = items.value.findIndex((item) => item.id === f.id);
+    if (fromIndex === -1 || fromIndex === toIndex) return false;
+    const ok = await reorder.moveFriend(fromIndex, toIndex);
+    if (!ok) return false;
+    const nextPage = computeFriendPage(toIndex, ADMIN_FRIENDS_PAGE_SIZE);
+    if (page.value !== nextPage) goToPage(nextPage);
+    toast.success(t("adminFriends.movedToPosition", { position: toIndex + 1 }));
+    await nextTick();
+    document
+      .getElementById(`friend-${f.id}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    return true;
+  }
+
+  async function submitMoveFriend(targetPosition: number) {
+    const target = movingFriend.value;
+    if (!target) {
+      moveDialogOpen.value = false;
+      return;
+    }
+    const ok = await moveFriendToIndex(target, targetPosition - 1);
+    if (ok) moveDialogOpen.value = false;
+  }
+
   const actions = useFriendsActions({
     t,
     items,
     batch,
     localizingAvatars,
+    compressingAvatars,
+    compressProgress,
     hostedAvatarPrefixes,
+    reordering: reorder.reordering,
     openEditDialog,
+    openMoveDialog,
+    moveFriendToIndex,
     setStatus,
     optimisticRemove,
   });
@@ -247,6 +282,8 @@ export function useFriendsPage() {
     highlightedId,
     checking,
     localizingAvatars,
+    compressingAvatars,
+    compressProgress,
     savingFriend,
     dialogOpen,
     editingFriendId,
@@ -254,6 +291,10 @@ export function useFriendsPage() {
     noticeDialogOpen,
     noticeMd,
     savingNotice,
+    moveDialogOpen,
+    movingFriend,
+    movingFriendPosition,
+    submitMoveFriend,
     page,
     totalPages,
     items,

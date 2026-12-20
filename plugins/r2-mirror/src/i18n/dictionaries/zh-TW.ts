@@ -4,12 +4,21 @@ export const r2MirrorAdmin = {
     mirrorBannerDesc:
       "偵測到已綁定靜態頁面快取儲存桶（{{name}}），但尚未產生靜態 HTML 快取。點擊下方按鈕完成首次產生後，後續發布與編輯會自動增量更新。",
     mirrorStaleTitle: "靜態頁面快取待重新整理",
-    mirrorStaleBadge: "待重新整理",
     mirrorStaleDesc:
       "主題、站點設定或模組等全站級變動已儲存，但尚未同步到 R2 靜態頁面快取。你可以先完成所有調整，再一次性全量重新整理。",
     mirrorRebuildNow: "立即重新整理靜態快取",
     mirrorRebuildRequiredToast:
       "變動已儲存。全站級變更不會自動全量重建，完成全部調整後請點擊右下角提示中的「立即重新整理靜態快取」。",
+    mirrorUnifiedTitle: "內容渲染與靜態快取待更新",
+    mirrorUnifiedDesc:
+      "偵測到 {{count}} 篇文章使用了舊版渲染格式，將先更新內容再重新整理靜態快取。",
+    mirrorUnifiedAction: "一鍵更新並重新整理",
+    mirrorRerenderPreparing: "正在準備更新舊版渲染...",
+    mirrorRerenderProgress: "正在更新舊版渲染（{{done}}/{{total}}）",
+    mirrorRerenderHint: "完成後將自動重新整理 R2 靜態頁面快取，請勿關閉頁面。",
+    mirrorRerenderPartialFailed:
+      "已更新 {{completed}} 篇，{{failed}} 篇失敗，已中止靜態快取重新整理。",
+    mirrorRerenderFailed: "更新舊版渲染失敗，已中止靜態快取重新整理。",
     mirrorSection: "靜態頁面加速",
     r2CacheSection: "靜態快取策略",
     r2CacheSectionDesc:

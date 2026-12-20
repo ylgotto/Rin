@@ -1,4 +1,3 @@
-import { prepareSyncEntryFtsStatements, prepareSyncTagsStatements } from "@openrin/blog-core";
 import type { ImportResultDTO } from "@openrin/blog-core/contracts";
 import { prepareCacheEpochBumpStatement } from "@openrin/core";
 import {
@@ -15,6 +14,7 @@ import type { RinArchiveData } from "./archive.ts";
 import type { PreparedArchiveFeed } from "./importer-archive-import-content.ts";
 import { importArchiveComments } from "./importer-archive-import-social.ts";
 import { BATCH_CHUNK_SIZE, IN_QUERY_CHUNK_SIZE } from "./importer-archive-utils.ts";
+import { buildImportedEntryChildStatements } from "./importer-entries-batch.ts";
 
 export async function persistArchiveImport(params: {
   db: RinDatabase;
@@ -112,45 +112,23 @@ export async function persistArchiveImport(params: {
     }
     stats.importedEntries += 1;
 
+    childStmts.push(
+      ...buildImportedEntryChildStatements({
+        db,
+        d1,
+        entryId: inserted.id,
+        status: f.status,
+        tags: f.tagNames,
+        nowIso,
+        translations: f.translations,
+      }),
+    );
     for (const tr of f.translations) {
-      childStmts.push(
-        prepInsert(db, "entry_translations", {
-          entry_id: inserted.id,
-          locale: tr.locale,
-          title: tr.title,
-          summary: tr.summary,
-          ai_summary: tr.aiSummary,
-          content_md: tr.contentMd,
-          rendered_html: tr.renderedHtml,
-          toc_json: tr.tocJson,
-          features_json: tr.featuresJson,
-          render_version: tr.renderVersion,
-          render_mode: tr.renderMode,
-          plain_text: tr.plainText,
-          sort_order: tr.sortOrder,
-          updated_at: nowIso,
-        }),
-      );
       compileTasks.push({
         type: "entries:compile-translation",
         data: { entryId: inserted.id, locale: tr.locale },
       });
     }
-    childStmts.push(
-      ...prepareSyncTagsStatements(db, inserted.id, f.tagNames, { replace: false, nowIso }),
-      ...prepareSyncEntryFtsStatements(
-        d1,
-        inserted.id,
-        f.status,
-        f.translations.map((tr) => ({
-          locale: tr.locale,
-          title: tr.title,
-          summary: tr.summary,
-          plainText: tr.plainText,
-        })),
-        { skipDelete: true },
-      ),
-    );
   }
 
   const preIdsList = [...preExistingEntryIds];
@@ -162,7 +140,7 @@ export async function persistArchiveImport(params: {
       childStmts.push(
         db
           .prepare(
-            `SELECT id, entry_id, user_id, guest_name, content, created_at FROM comments WHERE entry_id IN (${chunk.map(() => "?").join(", ")})`,
+            `SELECT c.id, c.entry_id, c.user_id, c.guest_name, c.content, c.created_at, u.display_name AS user_display_name FROM comments c LEFT JOIN users u ON u.id = c.user_id WHERE c.entry_id IN (${chunk.map(() => "?").join(", ")})`,
           )
           .bind(...chunk),
       );
@@ -191,6 +169,7 @@ export async function persistArchiveImport(params: {
         guest_name: string;
         content: string;
         created_at: string;
+        user_display_name?: string | null;
       }>
     > = [];
     if (existingCommentsReadIdx >= 0) {
@@ -203,6 +182,7 @@ export async function persistArchiveImport(params: {
             guest_name: string;
             content: string;
             created_at: string;
+            user_display_name?: string | null;
           }>,
         );
       }

@@ -1,17 +1,21 @@
 import { coreApi, isModuleEnabled, toastApiError, useAdminI18n } from "@openrin/admin-runtime";
-import type { EntryStatus, EntryType } from "@openrin/blog-core/contracts";
-import { SUPPORTED_LOCALES, type SupportedLocale } from "@openrin/contracts";
+import { useMultilingualDrafts } from "@openrin/blog-admin";
+import {
+  DEFAULT_POST_PERMALINK_FORMAT,
+  type EntryStatus,
+  type EntryType,
+  getPostPermalinkFormatFromSite,
+  type PostPermalinkFormat,
+} from "@openrin/blog-core/contracts";
 import { type RinSelectOption, toast } from "@openrin/ui";
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   buildExistingTranslateTargets,
   buildPublicEntryHref,
   type EditableTranslation,
   extractAllArticleImages,
-  getStatusBadgeTone,
   getStatusLabelKey,
-  getVisibilityBadgeTone,
   getVisibilityLabelKey,
 } from "../server/entry-meta.ts";
 import { entriesApi } from "./api.ts";
@@ -30,9 +34,21 @@ export function useEntryEditor() {
     return Number.isFinite(num) ? num : null;
   });
 
-  const enabledLocales = ref<SupportedLocale[]>([...SUPPORTED_LOCALES]);
-  const defaultLocale = ref<SupportedLocale>("zh-CN");
-  const activeLocale = ref<SupportedLocale>("zh-CN");
+  const {
+    enabledLocales,
+    defaultLocale,
+    activeLocale,
+    drafts: translations,
+    currentDraft: currentTranslation,
+    unusedLocales,
+    canTranslate,
+    addLocale: addTranslation,
+    reorderLocales: reorderTranslations,
+    replaceDrafts,
+    applyBootstrapLocales,
+  } = useMultilingualDrafts<EditableTranslation>({
+    createEmpty: (locale) => ({ locale, title: "", summary: "", aiSummary: "", contentMd: "" }),
+  });
 
   const slug = ref("");
   const type = ref<EntryType>("post");
@@ -46,8 +62,10 @@ export function useEntryEditor() {
   const password = ref("");
   const clearPassword = ref(false);
   const passwordHint = ref("");
+  const publishedAt = ref<string | null>(null);
+  const updatedAt = ref<string | null>(null);
+  const permalinkFormat = ref<PostPermalinkFormat>(DEFAULT_POST_PERMALINK_FORMAT);
 
-  const translations = reactive<EditableTranslation[]>([]);
   const loading = ref(true);
   const saving = ref(false);
   const aiGenerating = ref(false);
@@ -56,15 +74,6 @@ export function useEntryEditor() {
   const imagePickerOpen = ref(false);
   let pendingCoverUrlHandler: ((url: string) => Promise<void>) | null = null;
 
-  const currentTranslation = computed(() =>
-    translations.find((tr) => tr.locale === activeLocale.value),
-  );
-  const unusedLocales = computed(() =>
-    enabledLocales.value.filter((loc) => !translations.some((tr) => tr.locale === loc)),
-  );
-  const canTranslate = computed(() =>
-    enabledLocales.value.some((loc) => loc !== activeLocale.value),
-  );
   const existingTranslateTargets = computed(() => buildExistingTranslateTargets(translations));
   const articleImages = computed(() => extractAllArticleImages(translations, activeLocale.value));
 
@@ -74,15 +83,16 @@ export function useEntryEditor() {
     { value: "archived", label: t("adminEntries.statusArchived") },
   ]);
   const statusBadgeLabel = computed(() => t(getStatusLabelKey(status.value)));
-  const statusBadgeTone = computed(() => getStatusBadgeTone(status.value));
   const visibilityBadgeLabel = computed(() => t(getVisibilityLabelKey(status.value, listed.value)));
-  const visibilityBadgeTone = computed(() => getVisibilityBadgeTone(status.value, listed.value));
   const publicEntryHref = computed(() =>
     buildPublicEntryHref({
       entryId: entryId.value,
       status: status.value,
       slug: slug.value,
       type: type.value,
+      publishedAt: publishedAt.value,
+      updatedAt: updatedAt.value,
+      permalinkFormat: permalinkFormat.value,
       activeLocale: activeLocale.value,
       defaultLocale: defaultLocale.value,
     }),
@@ -94,8 +104,8 @@ export function useEntryEditor() {
     translations.splice(0, translations.length);
     try {
       const bootstrap = await coreApi.getSiteBootstrap();
-      enabledLocales.value = bootstrap.site.i18n.enabledLocales;
-      defaultLocale.value = bootstrap.site.i18n.defaultLocale;
+      applyBootstrapLocales(bootstrap.site.i18n);
+      permalinkFormat.value = getPostPermalinkFormatFromSite(bootstrap.site);
 
       if (entryId.value) {
         const detail = await entriesApi.getAdminEntry(entryId.value);
@@ -111,21 +121,19 @@ export function useEntryEditor() {
         password.value = "";
         clearPassword.value = false;
         passwordHint.value = detail.passwordHint ?? "";
+        publishedAt.value = detail.publishedAt ?? null;
+        updatedAt.value = detail.updatedAt ?? null;
 
-        for (const tr of detail.translations) {
-          translations.push({
+        replaceDrafts(
+          detail.translations.map((tr) => ({
             locale: tr.locale,
             title: tr.title,
             summary: tr.summary,
             aiSummary: tr.aiSummary ?? "",
             contentMd: tr.contentMd,
-          });
-        }
-        if (preserveLocale && translations.some((tr) => tr.locale === previousLocale)) {
-          activeLocale.value = previousLocale;
-        } else if (translations[0]) {
-          activeLocale.value = translations[0].locale;
-        }
+          })),
+          preserveLocale ? previousLocale : undefined,
+        );
       } else {
         slug.value = "";
         type.value = "post";
@@ -139,15 +147,10 @@ export function useEntryEditor() {
         password.value = "";
         clearPassword.value = false;
         passwordHint.value = "";
+        publishedAt.value = null;
+        updatedAt.value = null;
         const def = bootstrap.site.i18n.defaultLocale;
-        activeLocale.value = def;
-        translations.push({
-          locale: def,
-          title: "",
-          summary: "",
-          aiSummary: "",
-          contentMd: "",
-        });
+        replaceDrafts([{ locale: def, title: "", summary: "", aiSummary: "", contentMd: "" }], def);
       }
     } catch (err) {
       toastApiError(err, t("adminEditor.loadFailed"));
@@ -163,27 +166,6 @@ export function useEntryEditor() {
   watch(entryId, (nextId, prevId) => {
     if (nextId !== prevId) void loadEntry();
   });
-
-  function addTranslation(loc: SupportedLocale, activate = true) {
-    if (!translations.some((tr) => tr.locale === loc)) {
-      translations.push({
-        locale: loc,
-        title: "",
-        summary: "",
-        aiSummary: "",
-        contentMd: "",
-      });
-    }
-    if (activate) activeLocale.value = loc;
-  }
-
-  function reorderTranslations(fromLoc: SupportedLocale, targetLoc: SupportedLocale) {
-    const fromIdx = translations.findIndex((tr) => tr.locale === fromLoc);
-    const toIdx = translations.findIndex((tr) => tr.locale === targetLoc);
-    if (fromIdx < 0 || toIdx < 0) return;
-    const [moved] = translations.splice(fromIdx, 1);
-    if (moved) translations.splice(toIdx, 0, moved);
-  }
 
   async function handleSave(targetStatus?: EntryStatus) {
     if (saving.value) return;
@@ -288,9 +270,7 @@ export function useEntryEditor() {
     articleImages,
     statusOptions,
     statusBadgeLabel,
-    statusBadgeTone,
     visibilityBadgeLabel,
-    visibilityBadgeTone,
     publicEntryHref,
     addTranslation,
     reorderTranslations,

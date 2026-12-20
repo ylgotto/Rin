@@ -1,4 +1,5 @@
 import type { UpsertTranslationInput } from "@openrin/blog-core/contracts";
+import { isMissingTableError } from "@openrin/blog-core/fast-reader";
 import type { EntryFeatures, SupportedLocale, TocItem } from "@openrin/contracts";
 import { prepareCacheEpochBumpStatement } from "@openrin/core";
 import type { RinDatabase } from "@openrin/db";
@@ -11,6 +12,7 @@ import {
   renderMarkdownEdgeFallback,
   sanitizeRenderedHtml,
 } from "@openrin/markdown/edge";
+import { computeContentHash } from "./translation-compile-constants.ts";
 
 async function compileTranslation(tr: UpsertTranslationInput, markdownHooks?: MarkdownPluginHooks) {
   if (tr.renderedHtml && tr.renderedHtml.trim().length > 0) {
@@ -25,19 +27,22 @@ async function compileTranslation(tr: UpsertTranslationInput, markdownHooks?: Ma
       features,
       plainText,
       renderVersion: tr.renderVersion ?? RENDER_VERSION,
-      renderMode: tr.renderMode ?? ("browser-full" as const),
+      renderMode: tr.renderMode ?? ("edge-fallback" as const),
     };
   }
 
   return renderMarkdownEdgeFallback(tr.contentMd, { ...markdownHooks, allowStyleBlocks: true });
 }
 
-export const COMPILE_TRANSLATION_TASK = "entries:compile-translation";
-export const MAX_INLINE_QUEUE_HTML_BYTES = 96_000;
+export {
+  COMPILE_TRANSLATION_TASK,
+  MAX_INLINE_QUEUE_HTML_BYTES,
+} from "./translation-compile-constants.ts";
 
 export interface CompileTranslationTaskData {
   entryId: number;
   locale: string;
+  contentHash?: string;
   renderedHtml?: string;
   toc?: TocItem[];
   features?: EntryFeatures;
@@ -60,8 +65,8 @@ export async function compileEntryTranslationTask(
   const row = (await db
     .prepare(
       useStoredHtml
-        ? "SELECT id, title, summary, content_md, rendered_html FROM entry_translations WHERE entry_id = ? AND locale = ? LIMIT 1"
-        : "SELECT id, title, summary, content_md FROM entry_translations WHERE entry_id = ? AND locale = ? LIMIT 1",
+        ? "SELECT t.id, t.title, t.summary, t.content_md, t.rendered_html, t.render_version, e.status AS entry_status FROM entry_translations t INNER JOIN entries e ON e.id = t.entry_id WHERE t.entry_id = ? AND t.locale = ? LIMIT 1"
+        : "SELECT t.id, t.title, t.summary, t.content_md, t.render_version, e.status AS entry_status FROM entry_translations t INNER JOIN entries e ON e.id = t.entry_id WHERE t.entry_id = ? AND t.locale = ? LIMIT 1",
     )
     .bind(entryId, locale)
     .first()) as {
@@ -70,10 +75,29 @@ export async function compileEntryTranslationTask(
     summary: string;
     content_md: string;
     rendered_html?: string;
+    render_version?: number;
+    entry_status?: string;
   } | null;
 
   if (!row) {
     return false;
+  }
+
+  const expectedContentHash =
+    typeof data.contentHash === "string" && data.contentHash.trim()
+      ? data.contentHash.trim()
+      : undefined;
+  const targetVersion =
+    typeof data.renderVersion === "number" ? data.renderVersion : RENDER_VERSION;
+  if (expectedContentHash) {
+    const currentHash = await computeContentHash(row.content_md);
+    if (currentHash !== expectedContentHash) {
+      return false;
+    }
+    const currentVersion = Number(row.render_version ?? 0);
+    if (currentVersion > 0 && currentVersion >= targetVersion) {
+      return false;
+    }
   }
 
   const renderedHtml =
@@ -102,31 +126,64 @@ export async function compileEntryTranslationTask(
   );
 
   const nowIso = new Date().toISOString();
-  await db.batch([
-    db
-      .prepare(
-        "UPDATE entry_translations SET rendered_html = ?, toc_json = ?, features_json = ?, render_version = ?, render_mode = ?, plain_text = ?, updated_at = ? WHERE entry_id = ? AND locale = ?",
-      )
-      .bind(
-        compiled.renderedHtml,
-        JSON.stringify(compiled.toc),
-        JSON.stringify(compiled.features),
-        compiled.renderVersion,
-        compiled.renderMode,
-        compiled.plainText,
-        nowIso,
-        entryId,
-        locale,
-      ),
-    prepareCacheEpochBumpStatement(db, nowIso),
-  ]);
+  const isPublished = row.entry_status === "published";
+  const updateRes = expectedContentHash
+    ? await db
+        .prepare(
+          "UPDATE entry_translations SET rendered_html = ?, toc_json = ?, features_json = ?, render_version = ?, render_mode = ?, plain_text = ?, updated_at = ? WHERE entry_id = ? AND locale = ? AND content_md = ?",
+        )
+        .bind(
+          compiled.renderedHtml,
+          JSON.stringify(compiled.toc),
+          JSON.stringify(compiled.features),
+          compiled.renderVersion,
+          compiled.renderMode,
+          compiled.plainText,
+          nowIso,
+          entryId,
+          locale,
+          row.content_md,
+        )
+        .run()
+    : await db
+        .prepare(
+          "UPDATE entry_translations SET rendered_html = ?, toc_json = ?, features_json = ?, render_version = ?, render_mode = ?, plain_text = ?, updated_at = ? WHERE entry_id = ? AND locale = ?",
+        )
+        .bind(
+          compiled.renderedHtml,
+          JSON.stringify(compiled.toc),
+          JSON.stringify(compiled.features),
+          compiled.renderVersion,
+          compiled.renderMode,
+          compiled.plainText,
+          nowIso,
+          entryId,
+          locale,
+        )
+        .run();
 
-  if (compiled.plainText) {
-    await db
-      .prepare("UPDATE entries_fts SET plain_text = ? WHERE entry_id = ? AND locale = ?")
-      .bind(compiled.plainText, entryId, locale)
-      .run()
-      .catch(() => {});
+  if (expectedContentHash && (updateRes.meta?.changes ?? 0) === 0) {
+    return false;
+  }
+
+  if (isPublished) {
+    await prepareCacheEpochBumpStatement(db, nowIso).run();
+    if (compiled.plainText) {
+      try {
+        const ftsRes = await db
+          .prepare("UPDATE entries_fts SET plain_text = ? WHERE rowid = ?")
+          .bind(compiled.plainText, row.id)
+          .run();
+        if ((ftsRes.meta?.changes ?? 0) === 0) {
+          await db
+            .prepare("UPDATE entries_fts SET plain_text = ? WHERE entry_id = ? AND locale = ?")
+            .bind(compiled.plainText, entryId, locale)
+            .run();
+        }
+      } catch (err) {
+        if (!isMissingTableError(err)) throw err;
+      }
+    }
   }
 
   return true;

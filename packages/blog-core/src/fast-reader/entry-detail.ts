@@ -1,5 +1,6 @@
 import type {
   EntryFeatures,
+  MediaBlurHashLookup,
   MediaVariantsLookup,
   PublicSiteConfig,
   RenderMode,
@@ -15,6 +16,7 @@ import type {
   EntryStatus,
   EntryType,
 } from "../contracts/index.ts";
+import { buildEntryPath, getPostPermalinkFormatFromSite } from "../permalink.ts";
 import {
   type FastBatchContributor,
   type FastBatchState,
@@ -22,9 +24,10 @@ import {
   PUBLIC_ENTRY_VIEWABLE_SQL,
   type RawEntryListRow,
 } from "./entries.ts";
+import { resolveCoverBlurhash, sortEmbeddedTranslations } from "./entry-rows.ts";
 import {
   appendSiteBatch,
-  estimateReadingMinutes,
+  estimateReadingMinutesFromLengths,
   extractImageUrlsFromHtml,
   getReadSession,
   isMissingTableError,
@@ -40,13 +43,16 @@ interface RawEntryDetailTrRow {
   title: string;
   summary: string;
   ai_summary: string | null;
-  content_md: string;
+  content_md?: string;
   rendered_html: string;
   toc_json: string | null;
   features_json: string | null;
   render_version: number | null;
   render_mode: string;
-  plain_text: string;
+  plain_len?: number;
+  plain_bytes?: number;
+  sort_order?: number;
+  id?: number;
 }
 
 const DEFAULT_FEATURES: EntryFeatures = {
@@ -60,7 +66,12 @@ export async function fetchEntryPageFast(
   d1: D1Database,
   slug: string,
   preloadedSite?: PublicSiteConfig,
-  options?: { type?: "post" | "page"; contributors?: readonly FastBatchContributor[] },
+  options?: {
+    type?: "post" | "page";
+    contributors?: readonly FastBatchContributor[];
+    includeContentMd?: boolean;
+    locale?: SupportedLocale;
+  },
 ): Promise<{
   site: PublicSiteConfig;
   extras?: Record<string, unknown>;
@@ -73,6 +84,8 @@ export async function fetchEntryPageFast(
 }> {
   const session = getReadSession(d1);
   const contributors = options?.contributors ?? [];
+  const includeContentMd = options?.includeContentMd !== false;
+  const gateLocale = options?.locale;
   const numericId = /^[1-9]\d*$/.test(slug) ? Number(slug) : null;
   const isNumericLookup = numericId !== null && Number.isSafeInteger(numericId);
   const typeClause = options?.type ? " AND e.type = ?" : "";
@@ -87,6 +100,23 @@ export async function fetchEntryPageFast(
       ? [slug, options.type]
       : [slug];
 
+  const isActiveOrDefaultExpr =
+    "(t.locale = ? OR t.id = (SELECT t_def.id FROM entry_translations t_def WHERE t_def.entry_id = e.id ORDER BY t_def.sort_order ASC, t_def.id ASC LIMIT 1))";
+  const contentMdField = includeContentMd
+    ? gateLocale
+      ? `, 'content_md', CASE WHEN ${isActiveOrDefaultExpr} THEN t.content_md ELSE '' END`
+      : ", 'content_md', t.content_md"
+    : "";
+  const renderedHtmlField = gateLocale
+    ? `'rendered_html', CASE WHEN ${isActiveOrDefaultExpr} THEN t.rendered_html ELSE '' END`
+    : "'rendered_html', t.rendered_html";
+  const trLocaleBind: string[] = gateLocale
+    ? includeContentMd
+      ? [gateLocale, gateLocale]
+      : [gateLocale]
+    : [];
+  const trJsonExpr = `COALESCE((SELECT json_group_array(json_object('entry_id', t.entry_id, 'locale', t.locale, 'title', t.title, 'summary', t.summary, 'ai_summary', t.ai_summary${contentMdField}, ${renderedHtmlField}, 'toc_json', t.toc_json, 'features_json', t.features_json, 'render_version', t.render_version, 'render_mode', t.render_mode, 'plain_len', COALESCE(LENGTH(t.plain_text), 0), 'plain_bytes', COALESCE(LENGTH(CAST(t.plain_text AS BLOB)), 0), 'sort_order', t.sort_order, 'id', t.id)) FROM entry_translations t WHERE t.entry_id = e.id), '[]') AS _translations_json`;
+
   const buildStmts = (
     includePasswordCols: boolean,
   ): { stmts: D1PreparedStatement[]; contribCounts: number[] } => {
@@ -97,15 +127,10 @@ export async function fetchEntryPageFast(
       session
         .prepare(
           isNumericLookup
-            ? `SELECT e.id, e.slug, e.type, e.status, e.pinned, e.listed, e.cover_image${passwordCols}, e.published_at, e.updated_at, e.author_id, u.username, u.display_name, u.avatar_url FROM entries e LEFT JOIN users u ON e.author_id = u.id WHERE (e.slug = ? OR e.id = ?) AND ${PUBLIC_ENTRY_VIEWABLE_SQL}${typeClause} ORDER BY CASE WHEN e.slug = ? THEN 0 ELSE 1 END LIMIT 1`
-            : `SELECT e.id, e.slug, e.type, e.status, e.pinned, e.listed, e.cover_image${passwordCols}, e.published_at, e.updated_at, e.author_id, u.username, u.display_name, u.avatar_url FROM entries e LEFT JOIN users u ON e.author_id = u.id WHERE e.slug = ? AND ${PUBLIC_ENTRY_VIEWABLE_SQL}${typeClause} LIMIT 1`,
+            ? `SELECT e.id, e.slug, e.type, e.status, e.pinned, e.listed, e.cover_image${passwordCols}, e.published_at, e.updated_at, e.author_id, u.username, u.display_name, u.avatar_url, ${trJsonExpr} FROM entries e LEFT JOIN users u ON e.author_id = u.id WHERE (e.slug = ? OR e.id = ?) AND ${PUBLIC_ENTRY_VIEWABLE_SQL}${typeClause} ORDER BY CASE WHEN e.slug = ? THEN 0 ELSE 1 END LIMIT 1`
+            : `SELECT e.id, e.slug, e.type, e.status, e.pinned, e.listed, e.cover_image${passwordCols}, e.published_at, e.updated_at, e.author_id, u.username, u.display_name, u.avatar_url, ${trJsonExpr} FROM entries e LEFT JOIN users u ON e.author_id = u.id WHERE e.slug = ? AND ${PUBLIC_ENTRY_VIEWABLE_SQL}${typeClause} LIMIT 1`,
         )
-        .bind(...bindArgs),
-      session
-        .prepare(
-          `SELECT entry_id, locale, title, summary, ai_summary, content_md, rendered_html, toc_json, features_json, render_version, render_mode, plain_text FROM entry_translations WHERE entry_id = ${subQuery} ORDER BY sort_order ASC, id ASC`,
-        )
-        .bind(...bindArgs),
+        .bind(...trLocaleBind, ...bindArgs),
     );
     const contribCounts: number[] = [];
     for (const contrib of contributors) {
@@ -135,7 +160,9 @@ export async function fetchEntryPageFast(
     let idx = preloadedSite ? 0 : SITE_BATCH_STMT_COUNT;
     const rawSite = preloadedSite ?? parseSiteBatch(results);
     const entryRow = (results[idx++]?.results?.[0] ?? null) as RawEntryListRow | null;
-    const trRows = (results[idx++]?.results ?? []) as RawEntryDetailTrRow[];
+    const trRows = entryRow
+      ? sortEmbeddedTranslations(safeJson<RawEntryDetailTrRow[]>(entryRow._translations_json, []))
+      : [];
     const isProtectedEntry = Boolean(entryRow?.password_hash);
 
     const mediaUrls: Array<string | null | undefined> = preloadedSite
@@ -153,18 +180,25 @@ export async function fetchEntryPageFast(
     }
 
     const batchState: FastBatchState = { extras: {} };
-    for (const contrib of contributors) {
-      if (contrib.afterBatch) {
-        await contrib.afterBatch(
-          session,
-          { mediaUrls: mediaUrls.filter((u): u is string => Boolean(u)) },
-          batchState,
-        );
+    const filteredMediaUrls = mediaUrls.filter((u): u is string => Boolean(u));
+    if (filteredMediaUrls.length > 0) {
+      const afterPromises: Promise<void>[] = [];
+      for (const contrib of contributors) {
+        if (contrib.afterBatch) {
+          afterPromises.push(
+            contrib.afterBatch(session, { mediaUrls: filteredMediaUrls }, batchState),
+          );
+        }
+      }
+      if (afterPromises.length > 0) {
+        await Promise.all(afterPromises);
       }
     }
 
     const variantsByUrl: MediaVariantsLookup = batchState.variantsByUrl ?? new Map();
+    const blurhashByUrl: MediaBlurHashLookup = batchState.blurhashByUrl ?? new Map();
     const site = preloadedSite ?? parseSiteBatch(results, variantsByUrl);
+    const blurhashEnabled = site.blurhashEnabled !== false;
 
     for (let c = 0; c < contributors.length; c++) {
       const count = contribCounts[c] ?? 0;
@@ -184,11 +218,22 @@ export async function fetchEntryPageFast(
         const entry: EntryDetailDTO = {
           id: entryRow.id,
           slug: entryRow.slug,
+          path: buildEntryPath(
+            {
+              id: entryRow.id,
+              slug: entryRow.slug,
+              type: entryRow.type,
+              publishedAt: entryRow.published_at,
+              updatedAt: entryRow.updated_at,
+            },
+            getPostPermalinkFormatFromSite(site),
+          ),
           type: entryRow.type as EntryType,
           status: entryRow.status as EntryStatus,
           pinned: Boolean(entryRow.pinned),
           listed: Boolean(entryRow.listed),
           coverImage: resolveVariantUrlOrOriginal(entryRow.cover_image, "lg", variantsByUrl),
+          coverBlurhash: resolveCoverBlurhash(entryRow.cover_image, blurhashByUrl, blurhashEnabled),
           publishedAt: entryRow.published_at ?? null,
           updatedAt: entryRow.updated_at,
           author: {
@@ -208,13 +253,19 @@ export async function fetchEntryPageFast(
           aiSummary: isProtectedEntry ? null : (chosen.ai_summary ?? null),
           readingTimeMinutes: isProtectedEntry
             ? 0
-            : estimateReadingMinutes(chosen.plain_text ?? ""),
+            : estimateReadingMinutesFromLengths(
+                Number(chosen.plain_len ?? 0),
+                Number(chosen.plain_bytes ?? 0),
+              ),
           isProtected: isProtectedEntry,
           passwordHint: isProtectedEntry ? (entryRow.password_hint ?? null) : null,
-          contentMd: isProtectedEntry ? "" : chosen.content_md,
+          contentMd: isProtectedEntry || !includeContentMd ? "" : (chosen.content_md ?? ""),
           renderedHtml: isProtectedEntry
             ? ""
-            : rewriteResponsiveImagesInHtml(chosen.rendered_html, "lg", variantsByUrl),
+            : rewriteResponsiveImagesInHtml(chosen.rendered_html, "lg", variantsByUrl, {
+                blurhashLookup: blurhashByUrl,
+                blurhashEnabled,
+              }),
           toc: isProtectedEntry ? [] : safeJson<TocItem[]>(chosen.toc_json, []),
           features: isProtectedEntry
             ? { ...DEFAULT_FEATURES }

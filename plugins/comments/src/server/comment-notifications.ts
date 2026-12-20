@@ -2,10 +2,9 @@ import type { CommentDTO, CommentStatus, StoredCommentsConfig } from "@openrin/b
 import type { RinEnv } from "@openrin/server";
 import { resolveTaskQueue } from "@openrin/server/bindings";
 import { type BackgroundTaskPayload, enqueueTaskBatch } from "@openrin/server/task-queue";
-import {
-  loadCommentNotificationSettings,
-  loadHydratedComments,
-} from "./comment-notifications-query.ts";
+import { loadCommentNotificationBatch } from "./comment-notifications-query.ts";
+import { buildCreatedCommentDto, pickEntryTitle } from "./comment-write-helpers.ts";
+import { resolveCommentAvatar } from "./gravatar.ts";
 import { truncateCommentExcerpt } from "./notification-vars.ts";
 
 export interface PublicCommentParentRow {
@@ -50,6 +49,7 @@ const makeReplyTask = (
   meta: {
     dedupeAgainstAdminChannel: boolean;
     entrySlug: string;
+    entryPath?: string;
     entryTitle: string;
     entryType: string;
     parentAuthor: string;
@@ -73,6 +73,7 @@ export async function enqueuePublicCommentNotifications(
     readonly authorEmail: string;
     readonly authorUserId: number | null;
     readonly entrySlug: string;
+    readonly entryPath?: string;
     readonly entryTitle: string;
     readonly entryType: string;
     readonly parentRow: PublicCommentParentRow | null;
@@ -81,7 +82,17 @@ export async function enqueuePublicCommentNotifications(
   },
 ): Promise<void> {
   if (!resolveTaskQueue(env)) return;
-  const { dto, status, isAdmin, entrySlug, entryTitle, entryType, parentRow, siteOrigin } = input;
+  const {
+    dto,
+    status,
+    isAdmin,
+    entrySlug,
+    entryPath,
+    entryTitle,
+    entryType,
+    parentRow,
+    siteOrigin,
+  } = input;
   const isReply = dto.parentId !== null;
   const parentAuthor = parentRow
     ? (parentRow.user_display_name || parentRow.guest_name || "").trim()
@@ -96,6 +107,7 @@ export async function enqueuePublicCommentNotifications(
       makeTask(event, siteOrigin, {
         comment: dto,
         entrySlug,
+        ...(entryPath ? { entryPath } : {}),
         entryTitle,
         entryType,
         isReply,
@@ -118,6 +130,7 @@ export async function enqueuePublicCommentNotifications(
         makeReplyTask(dto, parentEmail, siteOrigin, {
           dedupeAgainstAdminChannel: !isAdmin,
           entrySlug,
+          ...(entryPath ? { entryPath } : {}),
           entryTitle,
           entryType,
           parentAuthor,
@@ -147,13 +160,13 @@ export async function enqueueApprovedCommentNotifications(
   const uniqueIds = [...new Set(commentIds)].filter((id) => Number.isFinite(id) && id > 0);
   if (uniqueIds.length === 0 || !resolveTaskQueue(env)) return;
 
-  const { commentsCfg, defaultLocale } = await loadCommentNotificationSettings(db);
+  const { commentsCfg, defaultLocale, rows, titlesByEntry } = await loadCommentNotificationBatch(
+    db,
+    uniqueIds,
+  );
   const sendApproval = (options?.sendApprovalNotice ?? true) && commentsCfg.notifyOnApproval;
   const sendReply = (options?.sendReplyNotice ?? true) && commentsCfg.notifyOnReply;
-  if (!sendApproval && !sendReply) return;
-
-  const { rows, titlesByEntry } = await loadHydratedComments(db, uniqueIds);
-  if (rows.length === 0) return;
+  if ((!sendApproval && !sendReply) || rows.length === 0) return;
 
   const skipParentAdmin = options?.skipParentAdmin ?? true;
   const dedupeAdminChannel = options?.dedupeAgainstAdminChannel ?? true;
@@ -161,23 +174,17 @@ export async function enqueueApprovedCommentNotifications(
 
   for (const r of rows) {
     if (r.status !== "approved") continue;
-    const trs = titlesByEntry.get(r.entry_id) ?? [];
-    const entryTitle =
-      trs.find((tr) => tr.locale === defaultLocale && tr.title.trim())?.title.trim() ||
-      trs.find((tr) => tr.title.trim())?.title.trim() ||
-      r.entry_slug;
-    const dto: CommentDTO = {
-      id: r.id,
-      entryId: r.entry_id,
-      parentId: r.parent_id,
-      authorName: r.user_display_name || r.guest_name || "Guest",
-      authorAvatar: r.user_avatar ?? null,
-      authorWebsite: r.guest_website || null,
-      isRegisteredUser: Boolean(r.user_id),
-      content: r.content,
-      status: r.status as CommentStatus,
-      createdAt: r.created_at,
-    };
+    const entryTitle = pickEntryTitle(
+      titlesByEntry.get(r.entry_id) ?? [],
+      defaultLocale,
+      r.entry_slug,
+    );
+    const dto = buildCreatedCommentDto(
+      r,
+      r.user_display_name || r.guest_name || "Guest",
+      resolveCommentAvatar(r.user_avatar, r.user_email || r.guest_email, commentsCfg),
+      Boolean(r.user_id),
+    );
     const authorEmail = (r.user_email || r.guest_email || options?.actorEmail || "").trim();
     const authorUid = r.user_id ?? options?.actorUserId ?? null;
 

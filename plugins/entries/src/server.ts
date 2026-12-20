@@ -1,5 +1,12 @@
 import "@openrin/blog-core/events";
+import {
+  BLOG_SETTING_KEYS,
+  DEFAULT_ENTRIES_CONFIG,
+  normalizePostPermalinkFormat,
+  type StoredEntriesConfig,
+} from "@openrin/blog-core/contracts";
 import { registerBlogPublicI18n } from "@openrin/blog-core/i18n/public";
+import { registerBlogPermissions } from "@openrin/blog-core/rbac";
 import type { SupportedLocale } from "@openrin/contracts";
 import { SETTING_KEYS } from "@openrin/core";
 import type { RinDatabase } from "@openrin/db";
@@ -12,13 +19,28 @@ import { DEFAULT_AI_CONFIG, type StoredAiConfig } from "@openrin/server/settings
 import { registerEntriesServerErrors } from "./i18n/server-errors.ts";
 import { ENTRIES_MCP_TOOLS } from "./server/mcp-tools.ts";
 import { ENTRY_NOTIFICATION_EVENTS } from "./server/notification-events.ts";
-import {
-  COMPILE_TRANSLATION_TASK,
-  compileEntryTranslationTask,
-} from "./server/translation-compile.ts";
+import { COMPILE_TRANSLATION_TASK } from "./server/translation-compile-constants.ts";
 
 registerBlogPublicI18n();
+registerBlogPermissions();
 registerEntriesServerErrors();
+
+const entriesSettingsSection = createJsonSettingsSection<StoredEntriesConfig>({
+  id: "entries",
+  key: BLOG_SETTING_KEYS.ENTRIES_CONFIG,
+  isPublic: true,
+  defaults: DEFAULT_ENTRIES_CONFIG,
+  toAdmin(stored) {
+    return {
+      postPermalinkFormat: normalizePostPermalinkFormat(stored.postPermalinkFormat),
+    };
+  },
+  fromInput(input) {
+    return {
+      postPermalinkFormat: normalizePostPermalinkFormat(input.postPermalinkFormat),
+    };
+  },
+});
 
 const aiSettingsSection = createJsonSettingsSection<StoredAiConfig>({
   id: "ai",
@@ -57,22 +79,6 @@ export const entriesServerPlugin = defineServerPlugin({
   inject: { required: ["router"], optional: ["queue", "mcp", "markdown", "notifier"] },
   apply(ctx) {
     const router = ctx.require("router");
-    ctx.onDispose(
-      router.lazy("/v1/entries", () =>
-        import("./server/routes-public.ts").then((m) => m.createPublicEntriesRoutes()),
-      ),
-    );
-    ctx.onDispose(
-      router.lazy("/v1/admin/entries", () =>
-        import("./server/entries.ts").then((m) => m.createEntryRoutes(ctx.emit)),
-      ),
-    );
-    ctx.onDispose(
-      router.lazy("/v1/admin/ai", () =>
-        import("./server/ai.ts").then((m) => m.createAdminAiRoutes()),
-      ),
-    );
-
     let markdownService: MarkdownService | null = null;
     ctx.inject(["markdown"], (mdCtx) => {
       markdownService = mdCtx.require("markdown");
@@ -81,10 +87,29 @@ export const entriesServerPlugin = defineServerPlugin({
       });
     });
 
+    ctx.onDispose(
+      router.lazy("/v1/entries", () =>
+        import("./server/routes-public.ts").then((m) => m.createPublicEntriesRoutes()),
+      ),
+    );
+    ctx.onDispose(
+      router.lazy("/v1/admin/entries", () =>
+        import("./server/entries.ts").then((m) =>
+          m.createEntryRoutes(ctx.emit, () => markdownService?.getHooks()),
+        ),
+      ),
+    );
+    ctx.onDispose(
+      router.lazy("/v1/admin/ai", () =>
+        import("./server/ai.ts").then((m) => m.createAdminAiRoutes()),
+      ),
+    );
+
     ctx.inject(["queue"], (qPluginCtx) => {
       const queue = qPluginCtx.require("queue");
       qPluginCtx.onDispose(
         queue.register(COMPILE_TRANSLATION_TASK, async (data, qCtx) => {
+          const { compileEntryTranslationTask } = await import("./server/translation-compile.ts");
           await compileEntryTranslationTask(
             qCtx.db as unknown as RinDatabase,
             data,
@@ -128,7 +153,11 @@ export const entriesServerPlugin = defineServerPlugin({
       );
     });
 
-    ctx.on("admin:settings-sections", (sections) => [...sections, aiSettingsSection]);
+    ctx.on("admin:settings-sections", (sections) => [
+      ...sections,
+      entriesSettingsSection,
+      aiSettingsSection,
+    ]);
 
     ctx.on("user:before-delete", async (rawPayload) => {
       const payload = rawPayload as { userId: number; db: D1Database };

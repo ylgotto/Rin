@@ -11,7 +11,13 @@ import { createJsonSettingsSection } from "@openrin/server/settings";
 import { DEFAULT_STORAGE_S3, type StoredStorageConfig } from "@openrin/server/settings-store";
 import { normalizeHttpUrl } from "@openrin/server/storage";
 import { registerMediaServerErrors } from "./i18n/server-errors.ts";
+import {
+  extractReferencedMediaKeys,
+  prepareMediaRefSyncStatements,
+  syncMediaReferencesSafe,
+} from "./lib/media-refs.ts";
 import { MEDIA_MIGRATIONS } from "./migrations.ts";
+import { mediaEntriesBatchContributor, mediaEntryBatchContributor } from "./server/fast-reader.ts";
 import { MEDIA_MCP_TOOLS } from "./server/mcp-tools.ts";
 
 registerMediaServerErrors();
@@ -96,6 +102,37 @@ export const mediaServerPlugin = defineServerPlugin({
         dbService = null;
       });
     });
+    ctx.on("entry:write-batch", ({ entryId, entrySlug, isNew, body, statements, db: reqDb }) => {
+      const targetDb = (reqDb ?? dbService?.raw) as unknown as D1Database | undefined;
+      if (!targetDb) return;
+      const translations = Array.isArray(body.translations)
+        ? (body.translations as Array<{
+            title?: string;
+            contentMd?: string;
+            renderedHtml?: string;
+          }>)
+        : [];
+      const texts: Array<string | null | undefined> = [
+        typeof body.coverImage === "string" ? body.coverImage : null,
+      ];
+      for (const tr of translations) {
+        texts.push(tr.contentMd || tr.renderedHtml);
+      }
+      const rawSlug = typeof body.slug === "string" ? body.slug.trim() : "";
+      const safeSlug =
+        rawSlug || (entrySlug && !entrySlug.startsWith("__pending_") ? entrySlug : "");
+      const refLabel =
+        translations.find((t) => typeof t.title === "string" && t.title.trim())?.title?.trim() ||
+        safeSlug ||
+        String(entryId);
+      const stmts = prepareMediaRefSyncStatements(targetDb, "entry", entryId, refLabel, texts, {
+        skipDelete: isNew,
+        entrySlug: isNew ? entrySlug : undefined,
+      });
+      if (stmts.length > 0) {
+        statements.push(...stmts);
+      }
+    });
     ctx.on("entry:after-batch", async ({ action, entryIds, db }) => {
       if (action !== "delete" || entryIds.length === 0) return;
       const targetDb = (db ?? dbService?.raw) as unknown as D1Database | undefined;
@@ -144,6 +181,11 @@ export const mediaServerPlugin = defineServerPlugin({
       qPluginCtx.onDispose(
         queue.register("media:backfill-refs", async (data, qCtx) => {
           const offset = Number(data.offset);
+          const rawAfterId = data.afterId;
+          const afterId =
+            typeof rawAfterId === "number" && Number.isFinite(rawAfterId) && rawAfterId >= 0
+              ? rawAfterId
+              : undefined;
           const batchSize = Number(data.batchSize);
           const rawStage = typeof data.stage === "string" ? data.stage : "light";
           const stage =
@@ -157,6 +199,7 @@ export const mediaServerPlugin = defineServerPlugin({
             Number.isFinite(offset) ? offset : 0,
             Number.isFinite(batchSize) && batchSize > 0 ? batchSize : 10,
             stage,
+            afterId,
           );
         }),
       );
@@ -193,14 +236,8 @@ export const mediaServerPlugin = defineServerPlugin({
       );
     });
 
-    ctx.on("public:entries-contributors", async (list) => {
-      const { mediaEntriesBatchContributor } = await import("./server/fast-reader.ts");
-      return [...list, mediaEntriesBatchContributor];
-    });
-    ctx.on("public:entry-contributors", async (list) => {
-      const { mediaEntryBatchContributor } = await import("./server/fast-reader.ts");
-      return [...list, mediaEntryBatchContributor];
-    });
+    ctx.on("public:entries-contributors", (list) => [...list, mediaEntriesBatchContributor]);
+    ctx.on("public:entry-contributors", (list) => [...list, mediaEntryBatchContributor]);
 
     ctx.on("admin:settings-sections", (sections) => [...sections, storageSettingsSection]);
 
@@ -213,7 +250,6 @@ export const mediaServerPlugin = defineServerPlugin({
         refLabel: string;
         texts: Iterable<string | null | undefined>;
       }) => {
-        const { syncMediaReferencesSafe } = await import("./lib/media-refs.ts");
         await syncMediaReferencesSafe(
           payload.db,
           payload.refKind as never,
@@ -242,9 +278,14 @@ export const mediaServerPlugin = defineServerPlugin({
     );
     ctx.on(
       "media:extract-keys" as never,
-      (async (payload: { texts: Iterable<string | null | undefined> }) => {
-        const { extractReferencedMediaKeys } = await import("./lib/media-refs.ts");
-        return extractReferencedMediaKeys(payload.texts);
+      ((payload: { texts: Iterable<string | null | undefined> }) =>
+        extractReferencedMediaKeys(payload.texts)) as never,
+    );
+    ctx.on(
+      "media:cleanup-unreferenced" as never,
+      (async (payload: { db: D1Database; env: RinEnv; assetIds: number[] }) => {
+        const { cleanupUnreferencedMediaAssets } = await import("./lib/media-batch-delete.ts");
+        return cleanupUnreferencedMediaAssets(payload.db, payload.env, payload.assetIds);
       }) as never,
     );
     ctx.on(

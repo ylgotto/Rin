@@ -35,6 +35,8 @@ function createCategoryTestDb() {
     "0001_moment_translations.sql",
     "0002_entry_translation_order.sql",
     "0011_entry_password.sql",
+    "0012_entry_pinned_at.sql",
+    "0013_entries_discovery_perf_indexes.sql",
   ]) {
     sqlite.exec(readFileSync(resolve(import.meta.dir, `../../../../migrations/${file}`), "utf8"));
   }
@@ -348,7 +350,7 @@ describe("@openrin/plugin-categories SSR & D1 query efficiency", () => {
     spy.reset();
     await disabledHost.matchAndLoad("/", spy.db, siteCfg);
     const disabledHomeRtts = spy.getRtts();
-    expect(disabledHomeRtts).toBe(2);
+    expect(disabledHomeRtts).toBe(1);
     expect(spy.getSql().filter((s) => /\bcategories\b/i.test(s))).toHaveLength(0);
 
     spy.reset();
@@ -378,7 +380,7 @@ describe("@openrin/plugin-categories SSR & D1 query efficiency", () => {
     // 4. /categories/tech via SSR host: no duplicate contributor filter or hydration statement
     spy.reset();
     await enabledHost.matchAndLoad("/categories/tech", spy.db, siteCfg);
-    expect(spy.getRtts()).toBe(3); // 1 RTT tree/counts + 2 RTTs entries list & hydrate
+    expect(spy.getRtts()).toBe(2); // 1 RTT tree/counts + 1 RTT entries list & hydrate
     const detailSql = spy.getSql();
     expect(detailSql.filter((s) => s.includes("INNER JOIN categories c"))).toHaveLength(1);
     const entryListSql = detailSql.find((s) => s.includes("ORDER BY e.pinned DESC"))!;

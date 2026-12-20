@@ -4,12 +4,9 @@ import { BUNDLED_MIGRATIONS } from "@openrin/db/migrations";
 import { renderHtmlDocument } from "@openrin/jsx";
 import { createApiApp } from "@openrin/server";
 import { sha256Hex } from "@openrin/server/crypto";
-import {
-  BUNDLED_FEATURE_MANIFESTS,
-  BUNDLED_PLUGIN_MIGRATIONS,
-  BUNDLED_SERVER_PLUGINS,
-  FORCED_MODULE_IDS,
-} from "../../.rin/generated/server-plugins.ts";
+import { BUNDLED_FEATURE_MANIFESTS } from "../../.rin/generated/feature-manifests.ts";
+import { BUNDLED_PLUGIN_MIGRATIONS } from "../../.rin/generated/plugin-migrations.ts";
+import { BUNDLED_SERVER_PLUGINS, FORCED_MODULE_IDS } from "../../.rin/generated/server-plugins.ts";
 import {
   BUNDLED_SSR_PLUGINS,
   BUNDLED_THEME_METADATA_LIST,
@@ -278,14 +275,34 @@ export async function measureRuntimePerf(rinRoot: string): Promise<{
     await renderHtmlDocument(renderThemeRoute(url, route));
   };
 
+  let d1CreateSeq = 0;
   const d1: D1MetricEntry[] = [
     await measureD1("perf/d1/api-site", inst, () => fetchText("/v1/site")),
     await measureD1("perf/d1/api-entries-list", inst, () => fetchText("/v1/entries?limit=20")),
     await measureD1("perf/d1/api-entry-detail", inst, () => fetchText("/v1/entries/bench-post-1")),
+    await measureD1("perf/d1/api-entry-create", inst, () =>
+      fetchText("/v1/admin/entries", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          slug: `bench-d1-create-${++d1CreateSeq}`,
+          type: "post",
+          status: "draft",
+          translations: [
+            {
+              locale: "zh-CN",
+              title: `Bench D1 Entry ${d1CreateSeq}`,
+              contentMd: "## Hello\n\nBenchmark write test.",
+            },
+          ],
+        }),
+      }),
+    ),
     await measureD1("perf/d1/api-tags", inst, () => fetchText("/v1/tags")),
     await measureD1("perf/d1/api-search", inst, () => fetchText("/v1/search?q=cloudflare")),
     await measureD1("perf/d1/ssr-home", inst, () => renderSsr("/")),
     await measureD1("perf/d1/ssr-entry", inst, () => renderSsr("/post/bench-post-1")),
+    await measureD1("perf/d1/ssr-tags", inst, () => renderSsr("/tags")),
   ];
 
   const latency: LatencyMetricEntry[] = [

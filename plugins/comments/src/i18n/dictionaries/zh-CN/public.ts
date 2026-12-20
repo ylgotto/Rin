@@ -17,5 +17,11 @@ export const commentsPublic = {
     approvedNotice: "评论已发布！",
     authorBadge: "作者",
     turnstileRequired: "请先完成人机验证",
+    sortNewest: "最新优先",
+    sortOldest: "最早优先",
+    sortToggleLabel: "切换评论排序",
+    openDrawer: "查看评论",
+    backToTop: "回到评论顶部",
+    closeDrawer: "关闭评论",
   },
 } as const;

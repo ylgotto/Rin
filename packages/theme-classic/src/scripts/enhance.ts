@@ -1,229 +1,238 @@
-function compactInlineScript(source: string): string {
-  return source
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith("//"))
-    .join("\n");
+function minifyInlineScript(source: string): string {
+  const out: string[] = [];
+  let inStr: '"' | "'" | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]!;
+    if (inStr) {
+      out.push(ch);
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      out.push(ch);
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "/") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch <= " ") {
+      const prev = out[out.length - 1] ?? "";
+      let j = i + 1;
+      while (j < source.length && source[j]! <= " ") j += 1;
+      const next = source[j] ?? "";
+      const prevWord = /[\w$]/.test(prev);
+      const nextWord = /[\w$]/.test(next);
+      if (prevWord && nextWord) out.push(" ");
+      i = j - 1;
+      continue;
+    }
+    out.push(ch);
+  }
+  return out.join("");
 }
 
-export const HEAD_THEME_SCRIPT = compactInlineScript(`(() => {
-  try {
-    const saved = localStorage.getItem("rin-theme-mode");
-    const pref = saved === "light" || saved === "dark" || saved === "auto" ? saved : "auto";
-    const dark = pref === "dark" || (pref === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-    const root = document.documentElement;
-    root.dataset.colorPreference = pref;
-    root.dataset.colorMode = dark ? "dark" : "light";
-    root.classList.toggle("dark", dark);
-  } catch {}
-})();`);
+export const HEAD_THEME_SCRIPT = [
+  "(()=>{try{",
+  'const saved=localStorage.getItem("rin-theme-mode");',
+  'const pref=saved==="light"||saved==="dark"||saved==="auto"?saved:"auto";',
+  'const dark=pref === "dark" || (pref === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches);',
+  "const root=document.documentElement;",
+  'root.dataset.colorPreference=pref;root.dataset.colorMode=dark?"dark":"light";root.classList.toggle("dark",dark);',
+  "}catch{}})();",
+].join("");
 
-export const BODY_ENHANCE_SCRIPT = compactInlineScript(`(() => {
-  const root = document.documentElement;
-  const media = window.matchMedia("(prefers-color-scheme: dark)");
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  const applyMode = (pref) => {
-    const valid = pref === "light" || pref === "dark" || pref === "auto" ? pref : "auto";
-    const dark = valid === "dark" || (valid === "auto" && media.matches);
-    root.dataset.colorPreference = valid;
-    root.dataset.colorMode = dark ? "dark" : "light";
-    root.classList.toggle("dark", dark);
-    document.querySelectorAll("button[data-classic-mode]").forEach((btn) => {
-      btn.setAttribute("aria-pressed", String(btn.dataset.classicMode === valid));
-    });
+export const BODY_ENHANCE_SCRIPT = minifyInlineScript(`(()=>{
+const doc=document,win=window,root=doc.documentElement;
+const q=(s,p=doc)=>p.querySelector(s),qa=(s,p=doc)=>p.querySelectorAll(s);
+const media=win.matchMedia("(prefers-color-scheme: dark)");
+const rm=win.matchMedia("(prefers-reduced-motion: reduce)");
+const getOff=()=>parseFloat(getComputedStyle(root).getPropertyValue("--header-scroll-offset"))||96;
+const modeBtns=qa("button[data-classic-mode]");
+const applyMode=(pref)=>{
+  const v=pref==="light"||pref==="dark"||pref==="auto"?pref:"auto";
+  const d=v==="dark"||(v==="auto"&&media.matches);
+  root.dataset.colorPreference=v;
+  root.dataset.colorMode=d?"dark":"light";
+  root.classList.toggle("dark",d);
+  modeBtns.forEach((b)=>b.setAttribute("aria-pressed",String(b.dataset.classicMode===v)));
+};
+let saved="auto";
+try{saved=localStorage.getItem("rin-theme-mode")||"auto";}catch{}
+applyMode(saved);
+modeBtns.forEach((b)=>b.addEventListener("click",()=>{
+  const m=b.dataset.classicMode||"auto";
+  applyMode(m);
+  try{localStorage.setItem("rin-theme-mode",m);}catch{}
+}));
+media.addEventListener("change",()=>{if(root.dataset.colorPreference==="auto")applyMode("auto");});
+
+const hdr=q(".classic-header");
+if(hdr){
+  const bh=hdr.dataset.behavior||"fixed";
+  const cls=qa(".classic-compact-desktop,.classic-compact-mobile",hdr);
+  let lastY=win.scrollY;
+  const onScr=()=>{
+    const y=win.scrollY,top=y<=24;
+    for(const el of cls)el.classList.toggle("is-scrolled",!top);
+    if(bh==="reveal")hdr.classList.toggle("is-hidden",!top&&y>=lastY);
+    lastY=y;
   };
-  let saved = "auto";
-  try { saved = localStorage.getItem("rin-theme-mode") || "auto"; } catch {}
-  applyMode(saved);
-  document.querySelectorAll("button[data-classic-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const mode = btn.dataset.classicMode || "auto";
-      applyMode(mode);
-      try { localStorage.setItem("rin-theme-mode", mode); } catch {}
-    });
-  });
-  media.addEventListener("change", () => {
-    if (root.dataset.colorPreference === "auto") applyMode("auto");
-  });
+  win.addEventListener("scroll",onScr,{passive:true});
+  onScr();
+  const upOff=()=>root.style.setProperty("--header-scroll-offset",Math.ceil((hdr.getBoundingClientRect().height||0)+16)+"px");
+  upOff();
+  if("ResizeObserver" in win)new ResizeObserver(upOff).observe(hdr);
+  win.addEventListener("resize",upOff);
+}
 
-  const header = document.querySelector(".classic-header");
-  if (header) {
-    const behavior = header.dataset.behavior || "fixed";
-    const compactEls = header.querySelectorAll(".classic-compact-desktop, .classic-compact-mobile");
-    let lastY = window.scrollY;
-    const onScroll = () => {
-      const y = window.scrollY;
-      const nearTop = y <= 24;
-      for (const el of compactEls) el.classList.toggle("is-scrolled", !nearTop);
-      if (behavior === "reveal") header.classList.toggle("is-hidden", !nearTop && y >= lastY);
-      lastY = y;
-    };
-    window.addEventListener("scroll", onScroll, { passive: true });
-    onScroll();
-    const updateOffset = () => {
-      root.style.setProperty("--header-scroll-offset", Math.ceil((header.getBoundingClientRect().height || 0) + 16) + "px");
-    };
-    updateOffset();
-    if ("ResizeObserver" in window) new ResizeObserver(updateOffset).observe(header);
-    window.addEventListener("resize", updateOffset);
+const onDoc=(t,fn)=>doc.addEventListener(t,fn);
+qa("[data-classic-menu-toggle]").forEach((tg)=>{
+  const id=tg.getAttribute("aria-controls");
+  const menu=id?doc.getElementById(id):null;
+  if(!menu)return;
+  const setO=(o)=>{
+    tg.setAttribute("aria-expanded",String(o));
+    tg.setAttribute("aria-label",o?tg.dataset.closeLabel||"Close menu":tg.dataset.openLabel||"Open menu");
+    menu.classList.toggle("is-open",o);
+  };
+  tg.addEventListener("click",(ev)=>{ev.stopPropagation();setO(tg.getAttribute("aria-expanded")!=="true");});
+  qa("a",menu).forEach((a)=>a.addEventListener("click",()=>setO(false)));
+  onDoc("click",(ev)=>{if(!tg.contains(ev.target)&&!menu.contains(ev.target))setO(false);});
+  onDoc("keydown",(ev)=>{if(ev.key==="Escape")setO(false);});
+});
+
+onDoc("click",(ev)=>{qa(".classic-rss-popover[open]").forEach((el)=>{if(!el.contains(ev.target))el.removeAttribute("open");});});
+onDoc("keydown",(ev)=>{if(ev.key==="Escape")qa(".classic-rss-popover[open]").forEach((el)=>el.removeAttribute("open"));});
+
+const resH=(link)=>{
+  const h=link?link.getAttribute("href")||"":"";
+  if(!h.startsWith("#")||h.length<=1)return null;
+  const raw=h.slice(1);let dec=raw;
+  try{dec=decodeURIComponent(raw);}catch{}
+  return doc.getElementById(raw)||doc.getElementById(dec);
+};
+const mToc=q(".classic-mobile-toc");
+const getTargetY=(tg)=>{
+  const maxY=Math.max(0,(root.scrollHeight||0)-(win.innerHeight||0));
+  return Math.min(maxY,Math.max(0,win.scrollY+tg.getBoundingClientRect().top-getOff()));
+};
+let tocLock=0,stopSettle=()=>{};
+const goH=(tg)=>{
+  if(!tg)return;
+  stopSettle();
+  if(mToc&&mToc.hasAttribute("open"))mToc.removeAttribute("open");
+  const delta=tg.getBoundingClientRect().top-getOff();
+  const fast=rm.matches||Math.abs(delta)>2*(win.innerHeight||0);
+  let lastTop=getTargetY(tg);
+  window.scrollTo({top:lastTop,behavior:fast?"auto":"smooth"});
+  if(tg.id&&window.history&&window.history.replaceState){
+    try{const h="#"+encodeURIComponent(tg.id);if(win.location.hash!==h)window.history.replaceState(null,"",h);}catch{}
   }
-
-  document.querySelectorAll("[data-classic-menu-toggle]").forEach((toggle) => {
-    const controlsId = toggle.getAttribute("aria-controls");
-    const menu = controlsId ? document.getElementById(controlsId) : null;
-    const backdrop = controlsId ? document.querySelector("[data-classic-menu-backdrop='" + controlsId + "']") : null;
-    if (!menu) return;
-    const setOpen = (open) => {
-      toggle.setAttribute("aria-expanded", String(open));
-      toggle.setAttribute("aria-label", open ? toggle.dataset.closeLabel || "Close menu" : toggle.dataset.openLabel || "Open menu");
-      menu.classList.toggle("is-open", open);
-      if (backdrop) backdrop.classList.toggle("is-open", open);
-    };
-    toggle.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      setOpen(toggle.getAttribute("aria-expanded") !== "true");
-    });
-    if (backdrop) backdrop.addEventListener("click", () => setOpen(false));
-    menu.querySelectorAll("a").forEach((a) => a.addEventListener("click", () => setOpen(false)));
-    document.addEventListener("click", (ev) => {
-      if (!toggle.contains(ev.target) && !menu.contains(ev.target)) setOpen(false);
-    });
-    document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") setOpen(false); });
-  });
-
-  document.querySelectorAll("[data-classic-secret-admin]").forEach((el) => {
-    let clicks = 0;
-    let timer = 0;
-    el.addEventListener("click", (ev) => {
-      if (ev.target && ev.target.closest("a")) return;
-      clicks += 1;
-      clearTimeout(timer);
-      if (clicks >= 3) {
-        clicks = 0;
-        const target = el.getAttribute("data-classic-secret-admin");
-        if (target) window.location.assign(target);
-        return;
-      }
-      timer = setTimeout(() => { clicks = 0; }, 800);
-    });
-  });
-
-  document.addEventListener("click", (ev) => {
-    document.querySelectorAll(".classic-rss-popover[open]").forEach((el) => {
-      if (!el.contains(ev.target)) el.removeAttribute("open");
-    });
-  });
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
-      document.querySelectorAll(".classic-rss-popover[open]").forEach((el) => el.removeAttribute("open"));
-    }
-  });
-
-  const resolveTargetHeading = (link) => {
-    const href = link ? link.getAttribute("href") || "" : "";
-    if (!href.startsWith("#") || href.length <= 1) return null;
-    const rawId = href.slice(1);
-    let decoded = rawId;
-    try { decoded = decodeURIComponent(rawId); } catch {}
-    return document.getElementById(decoded) || document.getElementById(rawId);
-  };
-
-  const scrollToHeading = (target) => {
-    if (!target) return;
-    const offset = parseFloat(getComputedStyle(root).getPropertyValue("--header-scroll-offset")) || 96;
-    const top = Math.max(0, window.scrollY + target.getBoundingClientRect().top - offset);
-    window.scrollTo({ top, behavior: reducedMotion.matches ? "auto" : "smooth" });
-    if (target.id && window.history && window.history.replaceState) {
-      try {
-        const hash = "#" + encodeURIComponent(target.id);
-        if (window.location.hash !== hash) window.history.replaceState(null, "", hash);
-      } catch {}
+  const prose=q(".rin-prose");
+  let sRaf=0,sTimer=0,ro=null,done=false;
+  const realign=()=>{
+    if(done)return;
+    if(tg.isConnected===false){stop();return;}
+    const nextTop=getTargetY(tg);
+    if(Math.abs(nextTop-lastTop)>2){
+      lastTop=nextTop;
+      window.scrollTo({top:nextTop,behavior:"auto"});
     }
   };
-
-  const mobileToc = document.querySelector(".classic-mobile-toc");
-  if (mobileToc) {
-    mobileToc.addEventListener("click", (ev) => {
-      const link = ev.target && ev.target.closest("a.classic-toc-link");
-      if (link) {
-        const target = resolveTargetHeading(link);
-        mobileToc.removeAttribute("open");
-        if (target) {
-          ev.preventDefault();
-          scrollToHeading(target);
-        }
-      }
-    });
+  const schedRealign=()=>{
+    if(done||sRaf)return;
+    sRaf=requestAnimationFrame(()=>{sRaf=0;realign();});
+  };
+  const onLoad=(ev)=>{
+    if(ev&&ev.target&&ev.target.tagName==="IMG")schedRealign();
+  };
+  const onIntent=()=>{stop();};
+  const stop=()=>{
+    if(done)return;
+    done=true;
+    tocLock=0;
+    if(sTimer){clearTimeout(sTimer);sTimer=0;}
+    if(sRaf){if(win.cancelAnimationFrame)win.cancelAnimationFrame(sRaf);sRaf=0;}
+    if(ro){ro.disconnect();ro=null;}
+    doc.removeEventListener("load",onLoad,true);
+    for(const ev of ["wheel","touchstart","pointerdown","keydown"]){
+      win.removeEventListener(ev,onIntent,true);
+    }
+    if(stopSettle===stop)stopSettle=()=>{};
+  };
+  stopSettle=stop;
+  tocLock=Date.now()+2200;
+  if(prose&&"ResizeObserver" in win){
+    ro=new win.ResizeObserver(schedRealign);
+    ro.observe(prose);
   }
-
-  const desktopToc = document.querySelector(".classic-desktop-toc");
-  if (desktopToc) {
-    const tocList = desktopToc.querySelector(".classic-toc-list");
-    const pairs = Array.from(desktopToc.querySelectorAll("a.classic-toc-link[href^='#']"))
-      .map((link) => {
-        const heading = resolveTargetHeading(link);
-        return heading ? { link, heading } : null;
-      })
-      .filter(Boolean);
-    let lastActiveLink = null;
-    let clickLockUntil = 0;
-
-    const applyActive = (activeLink) => {
-      if (!activeLink) return;
-      for (const p of pairs) {
-        if (p.link === activeLink) p.link.setAttribute("aria-current", "location");
-        else p.link.removeAttribute("aria-current");
-      }
-      if (activeLink !== lastActiveLink && tocList && tocList.scrollHeight > tocList.clientHeight) {
-        const listRect = tocList.getBoundingClientRect();
-        const linkRect = activeLink.getBoundingClientRect();
-        if (linkRect.top < listRect.top + 28 || linkRect.bottom > listRect.bottom - 28) {
-          const top = tocList.scrollTop + (linkRect.top - listRect.top) - (tocList.clientHeight - linkRect.height) / 2;
-          tocList.scrollTo({ top: Math.max(0, top), behavior: reducedMotion.matches ? "auto" : "smooth" });
-        }
-      }
-      lastActiveLink = activeLink;
-    };
-
-    const syncToc = () => {
-      if (!pairs.length || Date.now() < clickLockUntil) return;
-      const triggerY = (parseFloat(getComputedStyle(root).getPropertyValue("--header-scroll-offset")) || 96) + 24;
-      let chosen = pairs[0];
-      if (window.innerHeight + window.scrollY >= root.scrollHeight - 4) {
-        chosen = pairs[pairs.length - 1];
-      } else {
-        for (const p of pairs) {
-          if (p.heading.getBoundingClientRect().top <= triggerY) chosen = p;
-          else break;
-        }
-      }
-      applyActive(chosen.link);
-    };
-
-    let rafId = 0;
-    const scheduleSync = () => {
-      if (rafId) return;
-      rafId = requestAnimationFrame(() => { rafId = 0; syncToc(); });
-    };
-
-    desktopToc.addEventListener("click", (ev) => {
-      const link = ev.target && ev.target.closest("a.classic-toc-link");
-      if (link) {
-        const target = resolveTargetHeading(link);
-        if (target) {
-          ev.preventDefault();
-          clickLockUntil = Date.now() + 500;
-          applyActive(link);
-          scrollToHeading(target);
-        } else {
-          applyActive(link);
-        }
-      }
-    });
-
-    window.addEventListener("scroll", scheduleSync, { passive: true });
-    window.addEventListener("resize", scheduleSync, { passive: true });
-    window.addEventListener("hashchange", scheduleSync);
-    syncToc();
+  doc.addEventListener("load",onLoad,true);
+  for(const ev of ["wheel","touchstart","pointerdown","keydown"]){
+    win.addEventListener(ev,onIntent,{capture:true,passive:true});
   }
+  sTimer=setTimeout(stop,2200);
+};
+
+if(mToc){
+  mToc.addEventListener("click",(ev)=>{
+    const l=ev.target&&ev.target.closest("a.classic-toc-link");
+    if(l){const tg=resH(l);if(tg){ev.preventDefault();goH(tg);}else mToc.removeAttribute("open");}
+  });
+}
+
+let unbindToc=()=>{};
+const bindToc=()=>{
+  unbindToc();
+  const dToc=q(".classic-desktop-toc");
+  if(!dToc)return;
+  const list=q(".classic-toc-list",dToc);
+  const pairs=Array.from(qa("a.classic-toc-link[href^='#']",dToc)).map((l)=>{const h=resH(l);return h?{l,h}:null;}).filter(Boolean);
+  let last=null,raf=0;
+  const setA=(a)=>{
+    if(!a)return;
+    for(const p of pairs){if(p.l===a)p.l.setAttribute("aria-current","location");else p.l.removeAttribute("aria-current");}
+    if(a!==last&&list&&list.scrollHeight>list.clientHeight){
+      const lr=list.getBoundingClientRect(),ar=a.getBoundingClientRect();
+      if(ar.top<lr.top+28||ar.bottom>lr.bottom-28){
+        list.scrollTo({top:Math.max(0,list.scrollTop+(ar.top-lr.top)-(list.clientHeight-ar.height)/2),behavior:rm.matches?"auto":"smooth"});
+      }
+    }
+    last=a;
+  };
+  const sync=()=>{
+    if(!pairs.length||Date.now()<tocLock)return;
+    const ty=getOff()+24;let ch=pairs[0];
+    if(win.innerHeight+win.scrollY>=root.scrollHeight-4)ch=pairs[pairs.length-1];
+    else{for(const p of pairs){if(p.h.getBoundingClientRect().top<=ty)ch=p;else break;}}
+    setA(ch.l);
+  };
+  const sched=()=>{if(raf)return;raf=requestAnimationFrame(()=>{raf=0;sync();});};
+  const onClick=(ev)=>{
+    const l=ev.target&&ev.target.closest("a.classic-toc-link");
+    if(!l)return;
+    const tg=resH(l);
+    if(tg){ev.preventDefault();setA(l);goH(tg);}else setA(l);
+  };
+  dToc.addEventListener("click",onClick);
+  win.addEventListener("scroll",sched,{passive:true});
+  win.addEventListener("resize",sched,{passive:true});
+  win.addEventListener("hashchange",sched);
+  unbindToc=()=>{
+    stopSettle();
+    if(raf){if(win.cancelAnimationFrame)win.cancelAnimationFrame(raf);raf=0;}
+    dToc.removeEventListener("click",onClick);
+    win.removeEventListener("scroll",sched);
+    win.removeEventListener("resize",sched);
+    win.removeEventListener("hashchange",sched);
+  };
+  sync();
+};
+bindToc();
+onDoc("rin:prose-unlocked",bindToc);
 })();`);

@@ -62,6 +62,81 @@ describe("ensure-sdk automatic source-SDK fallback (#613)", () => {
         join(uiStylesDir, "lightbox.less"),
         ".rin-lightbox-img[data-svg='true'] { background: var(--rin-lightbox-svg-bg); }\n",
       );
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      const webHostClientDir = join(dir, "node_modules/@openrin/web-host/client");
+      mkdirSync(webHostClientDir, { recursive: true });
+      writeFileSync(
+        join(webHostClientDir, "prose-preview.js"),
+        "export async function enhanceProseContainer() {}\n",
+      );
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      const cliCommandsDir = join(dir, "node_modules/@openrin/cli/commands");
+      mkdirSync(cliCommandsDir, { recursive: true });
+      writeFileSync(
+        join(cliCommandsDir, "build-web.js"),
+        'export const META_NAME = "rin-prose-preview";\n',
+      );
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      const markdownDir = join(dir, "node_modules/@openrin/markdown");
+      mkdirSync(markdownDir, { recursive: true });
+      writeFileSync(join(markdownDir, "text.js"), "export function extractPlainText(html) {}\n");
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      const serverRoutesDir = join(dir, "node_modules/@openrin/server/routes");
+      mkdirSync(serverRoutesDir, { recursive: true });
+      writeFileSync(
+        join(serverRoutesDir, "meta.js"),
+        "export async function createPublicMetaAppAsync(options) {}\n",
+      );
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      writeFileSync(join(uiStylesDir, "web.less"), '@import "./controls-web.less";\n');
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      writeFileSync(
+        join(cliCommandsDir, "build-admin.js"),
+        "import { createAdminCodeSplittingGroups } from '../lib/admin-chunks.js';\n",
+      );
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      const adminRuntimeLibDir = join(dir, "node_modules/@openrin/admin-runtime/lib");
+      mkdirSync(adminRuntimeLibDir, { recursive: true });
+      writeFileSync(
+        join(adminRuntimeLibDir, "resource-api.js"),
+        "export const adminResourceApi = { getAdminResourcesManifest: () => cachedGet() };\n",
+      );
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      writeFileSync(join(uiDir, "table-viewer.js"), "export function enhanceProseTables() {}\n");
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      writeFileSync(
+        join(markdownDir, "edge.js"),
+        "export function sanitizeSvg(svg) { return svg; }\n",
+      );
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      writeFileSync(
+        join(coreDir, "settings.js"),
+        "export function parseSiteSettingsRows(rows) { return { publicSettings: {} }; }\n",
+      );
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      writeFileSync(
+        join(uiDir, "lightbox-transform.js"),
+        "export function applyRubberBand(value, min, max) { return value; }\n",
+      );
+      expect(hasRequiredSdkExports(dir)).toBe(false);
+
+      const notifDir = join(dir, "node_modules/@openrin/plugin-notifications");
+      mkdirSync(notifDir, { recursive: true });
+      writeFileSync(
+        join(notifDir, "server.js"),
+        "export const cloudflareEmail = { getConfigSchema() { return []; } };\n",
+      );
       expect(hasRequiredSdkExports(dir)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });

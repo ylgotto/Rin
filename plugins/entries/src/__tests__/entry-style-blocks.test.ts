@@ -21,6 +21,7 @@ function setupEntriesDb() {
     "../../../../migrations/0000_init.sql",
     "../../../../migrations/0001_moment_translations.sql",
     "../../../../migrations/0002_entry_translation_order.sql",
+    "../../../../migrations/0008_perf_indexes.sql",
   ]) {
     sqlite.exec(readFileSync(resolve(import.meta.dir, file), "utf8"));
   }
@@ -83,7 +84,7 @@ describe("admin-authored entry HTML/CSS/SVG fidelity (#616) & quick pin API (#61
       entryId: 1,
       locale: "en",
       renderedHtml: richSnippet,
-      renderMode: "browser-full",
+      renderMode: "edge-fallback",
     });
     expect(compiledSupplied).toBe(true);
     const suppliedRow = sqlite

@@ -10,7 +10,7 @@ import type { PublicSiteConfig, SupportedLocale } from "@openrin/contracts/lite"
 import { defineSsrPlugin, type SsrRegistryService } from "@openrin/plugin-kernel/ssr";
 import type { RinTheme, ThemeSiteViewModel } from "@openrin/theme-sdk";
 import { registerCategoriesPublicI18n } from "./i18n/public.ts";
-import { getCategoryAncestors, getCategoryDescendantIds } from "./lib/tree.ts";
+import { getCategoryAncestors } from "./lib/tree.ts";
 import { categoriesEntriesContributor, categoriesEntryContributor } from "./server/contributors.ts";
 import {
   findCategoryNodeBySlug,
@@ -30,6 +30,10 @@ const CATEGORY_DETAIL_RE = /^\/categories\/([^/]+?)(?:\/page\/([1-9]\d{0,4}))?$/
 
 interface SsrMediaService {
   fetchVariants: (session: unknown, urls: readonly string[]) => Promise<unknown>;
+  fetchMediaMetadata?: (
+    session: unknown,
+    urls: readonly string[],
+  ) => Promise<{ variantsByUrl: unknown; blurhashByUrl: unknown }>;
 }
 
 function buildFallbackEntriesContributors(
@@ -45,6 +49,15 @@ function buildFallbackEntriesContributors(
               batchCtx: { mediaUrls: readonly string[] },
               state: Record<string, unknown>,
             ) {
+              if (ssrMedia.fetchMediaMetadata) {
+                const { variantsByUrl, blurhashByUrl } = await ssrMedia.fetchMediaMetadata(
+                  session,
+                  batchCtx.mediaUrls,
+                );
+                state.variantsByUrl = variantsByUrl;
+                state.blurhashByUrl = blurhashByUrl;
+                return;
+              }
               state.variantsByUrl = await ssrMedia.fetchVariants(session, batchCtx.mediaUrls);
             },
           } as FastBatchContributor,
@@ -81,16 +94,27 @@ export default defineSsrPlugin({
         const categoryIds = Array.isArray(params.categoryIds)
           ? (params.categoryIds as number[])
           : undefined;
+        const categorySlug =
+          typeof params.categorySlug === "string" ? params.categorySlug : undefined;
         const entryIds = Array.isArray(params.entryIds) ? (params.entryIds as number[]) : undefined;
+        const pageSubQuery =
+          typeof params.pageSubQuery === "string" ? params.pageSubQuery : undefined;
+        const pageBindArgs = Array.isArray(params.pageBindArgs)
+          ? (params.pageBindArgs as (string | number)[])
+          : undefined;
         const filterPlan = categoriesEntriesContributor.buildFilter?.(session, {
           type,
           categoryIds,
+          categorySlug,
         });
         const stmts =
           categoriesEntriesContributor.buildStatements?.(session, {
             type,
             categoryIds,
+            categorySlug,
             entryIds,
+            pageSubQuery,
+            pageBindArgs,
           }) ?? [];
         return {
           filter: filterPlan
@@ -196,30 +220,19 @@ export default defineSsrPlugin({
         },
         async load(matchCtx, params) {
           const slug = params.slug!;
-          const preloadedSite = (matchCtx.preloadedSite ?? undefined) as unknown as
+          const preloadedSite = matchCtx.preloadedSite as unknown as PublicSiteConfig | undefined;
+          const siteHint = (matchCtx.siteHint ?? matchCtx.preloadedSite) as unknown as
             | PublicSiteConfig
             | undefined;
           const locale = (matchCtx.locale ??
-            preloadedSite?.i18n?.defaultLocale ??
+            siteHint?.i18n?.defaultLocale ??
             "zh-CN") as SupportedLocale;
-
-          const { flat, tree } = await loadPublicCategoriesTree(
-            matchCtx.db as unknown as D1Database,
-            locale,
-            preloadedSite?.i18n,
-          );
-          const matchedNode = findCategoryNodeBySlug(tree, slug);
-          if (!matchedNode) return null;
-
-          const ancestors = getCategoryAncestors(flat, matchedNode.id);
-          const children = matchedNode.children ?? [];
-          const descendantIds = getCategoryDescendantIds(flat, matchedNode.id);
 
           const rawPage = params.page
             ? Number(params.page)
             : Number(matchCtx.url.searchParams.get("page"));
           const page = Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : 1;
-          const pageSize = preloadedSite?.pageSize ?? 10;
+          const pageSize = siteHint?.pageSize ?? 10;
 
           // When invoked through SsrKernel, getBatchContributors("entries") already includes
           // categories, tags, and media contributors — do not duplicate them.
@@ -227,17 +240,25 @@ export default defineSsrPlugin({
             ? (matchCtx.getBatchContributors("entries") as FastBatchContributor[])
             : buildFallbackEntriesContributors(ssrMedia);
 
-          const batch = await fetchPublishedEntriesBatchFast(matchCtx.db as unknown as D1Database, {
-            type: "post",
-            categoryIds: descendantIds,
-            preloadedSite,
-            contributors,
-            pagination: {
-              limit: pageSize,
-              offset: (page - 1) * pageSize,
-              locale,
-            },
-          });
+          const [{ flat, tree }, batch] = await Promise.all([
+            loadPublicCategoriesTree(matchCtx.db as unknown as D1Database, locale, siteHint?.i18n),
+            fetchPublishedEntriesBatchFast(matchCtx.db as unknown as D1Database, {
+              type: "post",
+              categorySlug: slug,
+              preloadedSite,
+              contributors,
+              pagination: {
+                limit: pageSize,
+                offset: (page - 1) * pageSize,
+                locale,
+              },
+            }),
+          ]);
+          const matchedNode = findCategoryNodeBySlug(tree, slug);
+          if (!matchedNode) return null;
+
+          const ancestors = getCategoryAncestors(flat, matchedNode.id);
+          const children = matchedNode.children ?? [];
           const effectiveLocale = (matchCtx.locale ??
             batch.site.i18n.defaultLocale) as SupportedLocale;
           const { items: entries, total } = batch.mapEntries(effectiveLocale);
@@ -262,6 +283,13 @@ export default defineSsrPlugin({
             },
             site: batch.site as unknown as Record<string, unknown>,
           };
+        },
+        needsEnhancer(data, site) {
+          if (site.blurhashEnabled === false) return false;
+          return data.entries.some(
+            (entry) =>
+              Boolean(entry.coverBlurhash) || Boolean(entry.coverImage?.includes("#blurhash=")),
+          );
         },
         render({ data, theme, site, render, slots }) {
           const t = theme as unknown as RinTheme;

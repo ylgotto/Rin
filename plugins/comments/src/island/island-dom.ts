@@ -3,6 +3,42 @@ import type { UserDTO } from "@openrin/contracts/lite";
 import type { TranslateFn } from "@openrin/i18n/async";
 import { el, lucideSvg } from "@openrin/ui/dom";
 import { Reply } from "lucide";
+import { formatDateTimeInTz } from "../lib/format-time.ts";
+
+export function resolveCommentsTimeZone(root?: HTMLElement | null): string {
+  const fromDom = root?.dataset.rinTimezone?.trim();
+  if (fromDom) return fromDom;
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+const row = (
+  extra: Record<string, string>,
+  cls: string,
+  ...children: (HTMLElement | SVGElement | string | null | false)[]
+) => el("div", { class: cls, dataset: { gap: "2", align: "center", ...extra } }, ...children);
+
+const field = (label: string, input: HTMLInputElement) =>
+  el("label", { class: "rin-field" }, el("span", { class: "rin-field-label" }, label), input);
+
+const avatarSpan = (
+  src: string | null | undefined,
+  alt: string,
+  fallback: string | HTMLElement,
+  extra?: Record<string, string>,
+  lazy = false,
+) =>
+  el(
+    "span",
+    { class: "rin-avatar", dataset: { size: "sm", ...extra } },
+    src ? el("img", { src, alt, ...(lazy ? { loading: "lazy" } : {}) }) : fallback,
+  );
+
+const badge = (text: string, tone: string, cls = "rin-badge") =>
+  el("span", { class: cls, dataset: { tone } }, text);
 
 export function renderCommentIdentity(
   identitySlot: HTMLElement,
@@ -18,32 +54,19 @@ export function renderCommentIdentity(
     inputs.nameInput.required = false;
     const initial = (currentUser.displayName || currentUser.username).slice(0, 1).toUpperCase();
     identitySlot.replaceChildren(
-      el(
-        "div",
-        {
-          class: "rin-row rin-comment-user-pill",
-          dataset: { gap: "2", align: "center", justify: "between" },
-        },
-        el(
-          "div",
-          { class: "rin-row", dataset: { gap: "2", align: "center" } },
-          el(
-            "span",
-            { class: "rin-avatar", dataset: { size: "sm" } },
-            currentUser.avatarUrl
-              ? el("img", { src: currentUser.avatarUrl, alt: currentUser.displayName })
-              : el("span", null, initial),
-          ),
+      row(
+        { justify: "between" },
+        "rin-row rin-comment-user-pill",
+        row(
+          {},
+          "rin-row",
+          avatarSpan(currentUser.avatarUrl, currentUser.displayName, el("span", null, initial)),
           el(
             "span",
             { class: "rin-text", dataset: { size: "xs", weight: "medium" } },
             currentUser.displayName,
           ),
-          el(
-            "span",
-            { class: "rin-badge", dataset: { tone: "accent" } },
-            t("comments.authorBadge"),
-          ),
+          badge(t("comments.authorBadge"), "accent"),
         ),
         el(
           "span",
@@ -60,42 +83,28 @@ export function renderCommentIdentity(
     el(
       "div",
       { class: "rin-grid", dataset: { cols: "2", gap: "3" } },
-      el(
-        "label",
-        { class: "rin-field" },
-        el("span", { class: "rin-field-label" }, t("comments.nameLabel")),
-        inputs.nameInput,
-      ),
-      el(
-        "label",
-        { class: "rin-field" },
-        el("span", { class: "rin-field-label" }, t("comments.emailLabel")),
-        inputs.emailInput,
-      ),
+      field(t("comments.nameLabel"), inputs.nameInput),
+      field(t("comments.emailLabel"), inputs.emailInput),
     ),
-    el(
-      "label",
-      { class: "rin-field" },
-      el("span", { class: "rin-field-label" }, t("comments.websiteLabel")),
-      inputs.websiteInput,
-    ),
+    field(t("comments.websiteLabel"), inputs.websiteInput),
   );
 }
 
 function buildCommentElement(
   comment: CommentDTO,
   t: TranslateFn,
+  timezone: string,
   replyToName?: string,
   showReplyTarget = false,
   isReply = false,
   pending = false,
 ): HTMLLIElement {
-  const avatar = el(
-    "span",
-    { class: "rin-avatar", dataset: { size: "sm", rinCommentAvatar: "" } },
-    comment.authorAvatar
-      ? el("img", { src: comment.authorAvatar, alt: comment.authorName, loading: "lazy" })
-      : (comment.authorName.trim().slice(0, 1) || "?").toUpperCase(),
+  const avatar = avatarSpan(
+    comment.authorAvatar,
+    comment.authorName,
+    (comment.authorName.trim().slice(0, 1) || "?").toUpperCase(),
+    { rinCommentAvatar: "" },
+    true,
   );
   if (!comment.authorAvatar) avatar.setAttribute("aria-hidden", "true");
 
@@ -121,22 +130,18 @@ function buildCommentElement(
         )
       : nameSpan;
 
-  const authorMeta = el(
-    "div",
-    { class: "rin-row", dataset: { gap: "2", align: "center" } },
-    authorNode,
-    comment.isRegisteredUser
-      ? el("span", { class: "rin-badge", dataset: { tone: "accent" } }, t("comments.authorBadge"))
-      : null,
-  );
-
-  const pendingBadge = pending
-    ? el(
-        "span",
-        { class: "rin-badge rin-comment-pending-badge", dataset: { tone: "warning" } },
-        t("comments.pendingBadge"),
-      )
-    : null;
+  const parentLink =
+    showReplyTarget && comment.parentId !== null && replyToName
+      ? el(
+          "a",
+          {
+            href: `#comment-${comment.parentId}`,
+            class: "rin-comment-parent-link",
+            dataset: { rinIslandTrigger: "Comments" },
+          },
+          t("comments.repliedTo", { name: replyToName }),
+        )
+      : null;
 
   let replyBtn: HTMLButtonElement | null = null;
   if (!pending) {
@@ -158,66 +163,67 @@ function buildCommentElement(
     );
   }
 
-  const header = el(
-    "div",
-    { class: "rin-row", dataset: { gap: "2", align: "center", justify: "between", wrap: "true" } },
-    el("div", { class: "rin-row", dataset: { gap: "2", align: "center" } }, avatar, authorMeta),
-    el(
-      "div",
-      { class: "rin-row", dataset: { gap: "2", align: "center" } },
+  const header = row(
+    { justify: "between", wrap: "true" },
+    "rin-row",
+    row(
+      {},
+      "rin-row",
+      avatar,
+      row(
+        { wrap: "true" },
+        "rin-row",
+        authorNode,
+        comment.isRegisteredUser ? badge(t("comments.authorBadge"), "accent") : null,
+        parentLink,
+      ),
+    ),
+    row(
+      {},
+      "rin-row",
       el(
         "time",
-        { class: "rin-text", dataset: { tone: "muted", size: "xs" } },
-        comment.createdAt.slice(0, 16).replace("T", " "),
+        {
+          class: "rin-text",
+          datetime: comment.createdAt,
+          dataset: { tone: "muted", size: "xs" },
+        },
+        formatDateTimeInTz(comment.createdAt, timezone),
       ),
-      pendingBadge,
+      pending
+        ? badge(t("comments.pendingBadge"), "warning", "rin-badge rin-comment-pending-badge")
+        : null,
       replyBtn,
     ),
   );
 
-  const parentLink =
-    showReplyTarget && comment.parentId !== null && replyToName
-      ? el(
-          "a",
-          { href: `#comment-${comment.parentId}`, class: "rin-comment-parent-link" },
-          t("comments.repliedTo", { name: replyToName }),
-        )
-      : null;
-
-  const body = el(
-    "p",
-    {
-      class: "rin-comment-body",
-      dataset: { rinCommentBody: "" },
-    },
-    comment.content,
-  );
-
   const contentColumn = el(
     "div",
-    { class: "rin-column", dataset: { gap: "2" } },
+    { class: "rin-column", dataset: { gap: "2", rinCommentContent: "" } },
     header,
-    parentLink,
-    body,
+    el("p", { class: "rin-comment-body", dataset: { rinCommentBody: "" } }, comment.content),
   );
-  const article = isReply
-    ? el("article", { class: "rin-comment-reply" }, contentColumn)
-    : el("article", { class: "rin-comment-card" }, contentColumn);
 
   return el(
     "li",
     {
       id: `comment-${comment.id}`,
       class: isReply ? "rin-comment-item rin-comment-reply-item" : "rin-comment-item",
-      dataset: pending ? { rinCommentItem: "", rinCommentPending: "true" } : { rinCommentItem: "" },
+      dataset: {
+        rinCommentItem: "",
+        ...(pending ? { rinCommentPending: "true" } : {}),
+        rinCommentTime: comment.createdAt,
+        rinCommentId: String(comment.id),
+      },
     },
-    article,
+    el("article", { class: isReply ? "rin-comment-reply" : "rin-comment-card" }, contentColumn),
   );
 }
 
 export interface AppendCommentOptions {
   pending?: boolean;
   scroll?: boolean;
+  timezone?: string;
 }
 
 export function appendCommentToThread(
@@ -226,11 +232,11 @@ export function appendCommentToThread(
   replyToName?: string,
   options?: AppendCommentOptions,
 ): boolean {
-  if (document.getElementById(`comment-${comment.id}`)) {
-    return false;
-  }
+  if (document.getElementById(`comment-${comment.id}`)) return false;
   const pending = options?.pending ?? comment.status === "pending";
   const shouldScroll = options?.scroll ?? true;
+  const root = document.querySelector<HTMLElement>("[data-rin-comments-root]");
+  const timezone = options?.timezone?.trim() || resolveCommentsTimeZone(root);
   const emptyNode = document.querySelector<HTMLElement>("[data-rin-comments-empty]");
   if (emptyNode) emptyNode.hidden = true;
 
@@ -243,7 +249,15 @@ export function appendCommentToThread(
         parentDepth += 1;
         ancestor = ancestor.parentElement?.closest("[data-rin-comment-item]") ?? null;
       }
-      const newNode = buildCommentElement(comment, t, replyToName, parentDepth >= 1, true, pending);
+      const newNode = buildCommentElement(
+        comment,
+        t,
+        timezone,
+        replyToName,
+        parentDepth >= 1,
+        true,
+        pending,
+      );
       const replyHost =
         parentDepth === 0
           ? (parentLi.querySelector<HTMLElement>(":scope > article") ?? parentLi)
@@ -267,23 +281,18 @@ export function appendCommentToThread(
     }
   }
 
-  const newNode = buildCommentElement(comment, t, replyToName, false, false, pending);
-
+  const newNode = buildCommentElement(comment, t, timezone, replyToName, false, false, pending);
   let list = document.querySelector<HTMLOListElement>("[data-rin-static-comments]");
-  if (!list) {
-    const root = document.querySelector<HTMLElement>("[data-rin-comments-root]");
-    if (root) {
-      list = el("ol", {
-        class: "rin-comment-list",
-        dataset: { rinStaticComments: "" },
-      });
-      root.appendChild(list);
-    }
+  if (!list && root) {
+    list = el("ol", {
+      class: "rin-comment-list",
+      dataset: { rinStaticComments: "", rinCommentSort: "newest" },
+    });
+    root.appendChild(list);
   }
-  if (list) {
-    list.appendChild(newNode);
-    if (shouldScroll) newNode.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    return true;
-  }
-  return false;
+  if (!list) return false;
+  if (list.dataset.rinCommentSort === "oldest") list.appendChild(newNode);
+  else list.insertBefore(newNode, list.firstChild);
+  if (shouldScroll) newNode.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  return true;
 }

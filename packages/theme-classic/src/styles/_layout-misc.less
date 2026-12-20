@@ -19,15 +19,10 @@
   .rin-header-locale-dropdown {
     border-radius: 1rem;
     border: 1px solid rgb(var(--classic-border-rgb) / 0.1);
-    background: rgb(255 255 255 / 0.78);
+    background: var(--classic-locale-dropdown-bg);
     backdrop-filter: blur(24px);
     padding: 0.5rem;
   }
-}
-
-html.theme-classic.dark .classic-header-actions .rin-header-locale-dropdown,
-html.theme-classic[data-color-mode="dark"] .classic-header-actions .rin-header-locale-dropdown {
-  background: rgb(24 24 27 / 0.78);
 }
 
 .classic-compact-desktop .classic-header-actions,
@@ -50,24 +45,6 @@ html.theme-classic[data-color-mode="dark"] .classic-header-actions .rin-header-l
 
 .classic-mobile-menu-wrap {
   position: relative;
-}
-
-.classic-mobile-backdrop {
-  display: none;
-  position: fixed;
-  inset: 0;
-  z-index: 40;
-  background: rgb(0 0 0 / 0.25);
-
-  &.is-open {
-    display: block;
-  }
-}
-
-@media (max-width: 768px) {
-  body:has(.classic-mobile-menu.is-open) {
-    overflow: hidden;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -17,5 +17,11 @@ export const commentsPublic = {
     approvedNotice: "コメントを公開しました！",
     authorBadge: "著者",
     turnstileRequired: "先に認証を完了してください",
+    sortNewest: "新しい順",
+    sortOldest: "古い順",
+    sortToggleLabel: "コメントの並び順を切り替え",
+    openDrawer: "コメントを見る",
+    backToTop: "コメントの先頭へ",
+    closeDrawer: "コメントを閉じる",
   },
 } as const;

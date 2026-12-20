@@ -1,4 +1,4 @@
-import { LOCALE_LABELS } from "@openrin/contracts/lite";
+import { LOCALE_LABELS, resolveEffectiveTimeZone } from "@openrin/contracts/lite";
 import { buildLocalizedPath } from "@openrin/i18n/routing";
 import { RawHtml } from "@openrin/jsx";
 import { Avatar, type ThemePageProps } from "@openrin/theme-sdk";
@@ -7,6 +7,7 @@ import { Folder, Lock, Sparkles } from "lucide";
 import { ClassicToc } from "../components/ClassicToc.tsx";
 import { getClassicLabels } from "../labels.ts";
 import { BaseLayout } from "../layouts/BaseLayout.tsx";
+import { formatDateInTz } from "../lib/format-time.ts";
 import type { EntryPageSlots, EntryPageViewModel } from "../types.ts";
 
 export function Entry({
@@ -16,8 +17,12 @@ export function Entry({
 }: ThemePageProps<EntryPageViewModel, EntryPageSlots>) {
   const { site, entry } = model;
   const labels = getClassicLabels(site.locale);
-  const publishedDate = (entry.publishedAt ?? entry.updatedAt).slice(0, 10);
-  const updatedDate = entry.updatedAt.slice(0, 10);
+  const timezone = resolveEffectiveTimeZone(
+    (site as { timezone?: string }).timezone,
+    site.defaultLocale ?? site.locale,
+  );
+  const publishedDate = formatDateInTz(entry.publishedAt ?? entry.updatedAt, timezone);
+  const updatedDate = formatDateInTz(entry.updatedAt, timezone);
   const isProtected = Boolean(entry.isProtected);
   const hasToc = !isProtected && entry.toc.length > 1;
 
@@ -54,13 +59,23 @@ export function Entry({
 
               <header>
                 <Row gap={2} align="center" wrap class="classic-entry-meta">
-                  <Text as="time" size="xs" tone="muted">
+                  <time
+                    class="rin-text"
+                    data-tone="muted"
+                    data-size="xs"
+                    datetime={entry.publishedAt ?? entry.updatedAt}
+                  >
                     {site.t("entry.publishedOn")} {publishedDate}
-                  </Text>
+                  </time>
                   {updatedDate !== publishedDate ? (
-                    <Text as="time" size="xs" tone="muted">
+                    <time
+                      class="rin-text"
+                      data-tone="muted"
+                      data-size="xs"
+                      datetime={entry.updatedAt}
+                    >
                       {site.t("entry.updatedOn")} {updatedDate}
-                    </Text>
+                    </time>
                   ) : null}
                   {isProtected ? (
                     <span class="classic-entry-protected-badge">
@@ -106,7 +121,7 @@ export function Entry({
               ) : isProtected ? (
                 <details class="classic-mobile-toc" data-rin-mobile-toc="" hidden>
                   <summary>{labels.tocLabel}</summary>
-                  <ul class="classic-toc-list" style="margin-top: 0.625rem;" />
+                  <ul class="classic-toc-list" data-rin-toc-list="" style="margin-top: 0.625rem;" />
                 </details>
               ) : null}
 
@@ -116,7 +131,9 @@ export function Entry({
                     <Icon icon={Sparkles} size={15} class="classic-ai-summary-icon" />
                     <span class="classic-ai-summary-title">{site.t("entry.aiSummaryTitle")}</span>
                   </Row>
-                  <p class="classic-ai-summary-body">{entry.aiSummary}</p>
+                  <p class="classic-ai-summary-body" data-rin-ai-summary-body="">
+                    {entry.aiSummary}
+                  </p>
                 </aside>
               ) : isProtected && site.modules["ai-summary"] ? (
                 <aside class="classic-ai-summary" data-rin-ai-summary="" hidden>
@@ -124,7 +141,7 @@ export function Entry({
                     <Icon icon={Sparkles} size={15} class="classic-ai-summary-icon" />
                     <span class="classic-ai-summary-title">{site.t("entry.aiSummaryTitle")}</span>
                   </Row>
-                  <p class="classic-ai-summary-body" />
+                  <p class="classic-ai-summary-body" data-rin-ai-summary-body="" />
                 </aside>
               ) : null}
 
@@ -218,18 +235,29 @@ export function Entry({
           </Column>
 
           {hasToc ? (
-            <aside class="classic-desktop-toc" id="rin-toc" aria-label={labels.tocLabel}>
+            <aside
+              class="classic-desktop-toc"
+              id="rin-toc"
+              data-rin-comments-toc-anchor=""
+              aria-label={labels.tocLabel}
+            >
               <Text as="h2" size="lg" weight="bold" class="classic-toc-heading">
                 {labels.tocLabel}
               </Text>
               <ClassicToc toc={entry.toc} />
             </aside>
           ) : isProtected ? (
-            <aside class="classic-desktop-toc" id="rin-toc" aria-label={labels.tocLabel} hidden>
+            <aside
+              class="classic-desktop-toc"
+              id="rin-toc"
+              data-rin-comments-toc-anchor=""
+              aria-label={labels.tocLabel}
+              hidden
+            >
               <Text as="h2" size="lg" weight="bold" class="classic-toc-heading">
                 {labels.tocLabel}
               </Text>
-              <ul class="classic-toc-list" />
+              <ul class="classic-toc-list" data-rin-toc-list="" />
             </aside>
           ) : null}
         </div>

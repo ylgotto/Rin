@@ -22,6 +22,7 @@ export interface EntryBeforeUpdateHookPayload {
 export interface EntryWriteBatchHookPayload {
   readonly db?: RinD1Database;
   readonly entryId: number;
+  readonly entrySlug?: string;
   readonly isNew: boolean;
   readonly body: Record<string, unknown>;
   readonly nowIso: string;
@@ -94,6 +95,7 @@ declare module "@openrin/plugin-kernel" {
       slug: string;
       type: string;
       status: string;
+      skipFtsSync?: boolean;
     }) => void | Promise<void>;
     "entry:after-publish": (payload: {
       readonly db?: RinD1Database;

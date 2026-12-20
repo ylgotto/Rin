@@ -1,6 +1,6 @@
 /** @jsxImportSource @openrin/jsx */
 
-import type { EntryType, TagDTO } from "@openrin/blog-core/contracts";
+import type { EntrySummaryDTO, EntryType, TagDTO } from "@openrin/blog-core/contracts";
 import {
   type FastD1Client,
   fetchPublishedEntriesBatchFast,
@@ -18,6 +18,16 @@ import { renderTagDetailFallback, renderTagsIndexFallback } from "./ssr/fallback
 registerTagsPublicI18n();
 
 const TAG_DETAIL_RE = /^\/tags\/([^/]+?)(?:\/page\/([1-9]\d{0,4}))?$/;
+
+function entriesNeedBlurHashEnhancer(
+  entries: readonly EntrySummaryDTO[],
+  site: Record<string, unknown>,
+): boolean {
+  if (site.blurhashEnabled === false) return false;
+  return entries.some(
+    (entry) => Boolean(entry.coverBlurhash) || Boolean(entry.coverImage?.includes("#blurhash=")),
+  );
+}
 
 function parseTagPage(rawPathPage: string | undefined, rawQueryPage: string | null): number | null {
   if (rawPathPage !== undefined) {
@@ -56,12 +66,19 @@ export default defineSsrPlugin({
         const type = (params.type ?? "post") as EntryType;
         const tagSlug = typeof params.tagSlug === "string" ? params.tagSlug : undefined;
         const entryIds = Array.isArray(params.entryIds) ? (params.entryIds as number[]) : undefined;
+        const pageSubQuery =
+          typeof params.pageSubQuery === "string" ? params.pageSubQuery : undefined;
+        const pageBindArgs = Array.isArray(params.pageBindArgs)
+          ? (params.pageBindArgs as (string | number)[])
+          : undefined;
         const filterPlan = tagsEntriesContributor.buildFilter?.(session, { type, tagSlug });
         const stmts =
           tagsEntriesContributor.buildStatements?.(session, {
             type,
             tagSlug,
             entryIds,
+            pageSubQuery,
+            pageBindArgs,
           }) ?? [];
         return {
           filter: filterPlan
@@ -115,7 +132,7 @@ export default defineSsrPlugin({
         id: "tags-index",
         match: (path) => (path === "/tags" ? {} : null),
         async load({ db, preloadedSite }) {
-          const tagsSql = `SELECT tg.id, tg.slug, tg.name, COUNT(DISTINCT et.entry_id) AS count FROM tags tg INNER JOIN entry_tags et ON et.tag_id = tg.id INNER JOIN entries e ON e.id = et.entry_id WHERE e.type = 'post' AND ${PUBLIC_ENTRY_LISTED_SQL} GROUP BY tg.id, tg.slug, tg.name ORDER BY count DESC, tg.name ASC`;
+          const tagsSql = `SELECT tg.id, tg.slug, tg.name, COUNT(et.entry_id) AS count FROM tags tg INNER JOIN entry_tags et ON et.tag_id = tg.id INNER JOIN entries e ON e.id = et.entry_id WHERE e.type = 'post' AND ${PUBLIC_ENTRY_LISTED_SQL} GROUP BY tg.id, tg.slug, tg.name ORDER BY count DESC, tg.name ASC`;
           if (preloadedSite) {
             const tagsRes = await db.prepare(tagsSql).all<TagDTO>();
             return {
@@ -171,8 +188,10 @@ export default defineSsrPlugin({
           const tagSlug = params.slug!;
           const page = parseTagPage(params.page, matchCtx.url.searchParams.get("page"));
           if (page === null) return null;
-          const preloadedSite = matchCtx.preloadedSite as { pageSize?: number } | undefined;
-          const pageSize = Math.max(1, preloadedSite?.pageSize ?? 10);
+          const siteHint = (matchCtx.siteHint ?? matchCtx.preloadedSite) as
+            | { pageSize?: number }
+            | undefined;
+          const pageSize = Math.max(1, siteHint?.pageSize ?? 10);
           const fallbackContributors = [
             tagsEntriesContributor,
             ...(ssrMedia
@@ -207,22 +226,30 @@ export default defineSsrPlugin({
             contributors: contributors as never,
           });
           if (!batch.tag) return null;
+          const effectiveLocale = (matchCtx.locale ??
+            batch.site.i18n.defaultLocale) as SupportedLocale;
+          const { items: entries, total } = batch.mapEntries(effectiveLocale);
           return {
-            data: { batch, tagSlug, tagName: batch.tag.name, page, pageSize },
+            data: { entries, total, tagSlug, tagName: batch.tag.name, page, pageSize },
             site: batch.site as unknown as Record<string, unknown>,
           };
+        },
+        needsEnhancer(data, site) {
+          const d = data as { entries: EntrySummaryDTO[] };
+          return entriesNeedBlurHashEnhancer(d.entries, site);
         },
         render({ data, theme, site, render, slots }) {
           const t = theme as unknown as RinTheme;
           const s = site as unknown as ThemeSiteViewModel;
           const d = data as {
-            batch: Awaited<ReturnType<typeof fetchPublishedEntriesBatchFast>>;
+            entries: EntrySummaryDTO[];
+            total: number;
             tagSlug: string;
             tagName: string;
             page: number;
             pageSize: number;
           };
-          const { items: entries, total } = d.batch.mapEntries(s.locale);
+          const { entries, total } = d;
           const totalPages = Math.max(1, Math.ceil(total / Math.max(1, d.pageSize)));
           if (t.pages.TagDetail) {
             return t.pages.TagDetail({

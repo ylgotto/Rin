@@ -1,8 +1,12 @@
 import type { ExistingTargetContent } from "@openrin/blog-admin";
-import type { EntryType } from "@openrin/blog-core/contracts";
+import {
+  buildEntryPath,
+  type EntryType,
+  type PostPermalinkFormat,
+} from "@openrin/blog-core/contracts";
 import type { SupportedLocale } from "@openrin/contracts";
 import { buildLocalizedPath } from "@openrin/i18n/routing";
-import { extractImagesFromMarkdown } from "@openrin/markdown/edge";
+import { extractImagesFromMarkdown } from "@openrin/markdown/text";
 
 export interface EditableTranslation {
   locale: SupportedLocale;
@@ -56,14 +60,8 @@ export function extractAllArticleImages(
   const seen = new Set<string>();
   const all: string[] = [];
   const active = translations.find((tr) => tr.locale === activeLocale);
-  for (const url of extractImagesFromMarkdown(active?.contentMd ?? "")) {
-    if (!seen.has(url)) {
-      seen.add(url);
-      all.push(url);
-    }
-  }
-  for (const tr of translations) {
-    if (tr.locale === activeLocale) continue;
+  const ordered = active ? [active, ...translations.filter((tr) => tr !== active)] : translations;
+  for (const tr of ordered) {
     for (const url of extractImagesFromMarkdown(tr.contentMd)) {
       if (!seen.has(url)) {
         seen.add(url);
@@ -94,6 +92,9 @@ export function buildPublicEntryHref(params: {
   status: string;
   slug: string;
   type: EntryType;
+  publishedAt?: string | null;
+  updatedAt?: string | null;
+  permalinkFormat?: PostPermalinkFormat;
   activeLocale: SupportedLocale;
   defaultLocale: SupportedLocale;
 }): string | null {
@@ -101,6 +102,15 @@ export function buildPublicEntryHref(params: {
   if (!params.entryId || params.status !== "published" || !cleanSlug) {
     return null;
   }
-  const basePath = params.type === "page" ? `/${cleanSlug}` : `/post/${cleanSlug}`;
+  const basePath = buildEntryPath(
+    {
+      id: params.entryId,
+      slug: cleanSlug,
+      type: params.type,
+      publishedAt: params.publishedAt,
+      updatedAt: params.updatedAt,
+    },
+    params.permalinkFormat,
+  );
   return buildLocalizedPath(basePath, params.activeLocale, params.defaultLocale);
 }

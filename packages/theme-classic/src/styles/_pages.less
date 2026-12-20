@@ -1,4 +1,5 @@
-.classic-prose {
+.classic-prose,
+.classic-entry-article > .rin-prose {
   font-size: 1rem;
   line-height: 1.75;
   color: var(--classic-text);
@@ -63,6 +64,18 @@
   flex-shrink: 0;
   font-size: 0.875rem;
   color: var(--classic-text-muted);
+}
+
+.classic-archive-link {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--classic-text);
+  overflow-wrap: anywhere;
+  transition: color 0.15s ease;
+
+  &:hover {
+    color: var(--classic-theme);
+  }
 }
 
 /* Tags: compact wrapping pill cloud inside a clean white card */

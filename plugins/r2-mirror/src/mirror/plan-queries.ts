@@ -1,6 +1,34 @@
 import { isMissingTableError } from "@openrin/blog-core/fast-reader";
+import type { PublicSiteConfig } from "@openrin/contracts";
+import type { RinEnv } from "@openrin/server";
 import { buildTagPaths, publicPathToR2Key } from "./paths.ts";
-import type { MirrorMutationHint } from "./types.ts";
+import { type MirrorMutationHint, PUBLISHED_SQL, type PublishedEntryRow } from "./types.ts";
+
+export const MIRROR_FULL_ENTRIES_CHUNK_SIZE = 2000;
+
+export async function fetchRemainingPublishedEntries(
+  db: D1Database,
+  firstPage: readonly PublishedEntryRow[],
+  chunkSize = MIRROR_FULL_ENTRIES_CHUNK_SIZE,
+): Promise<PublishedEntryRow[]> {
+  if (firstPage.length < chunkSize) return [...firstPage];
+  const entries: PublishedEntryRow[] = [...firstPage];
+  let lastId = firstPage[firstPage.length - 1]!.id;
+  while (true) {
+    const pageRes = await db
+      .prepare(
+        `SELECT id, slug, type, listed, published_at, updated_at FROM entries WHERE id > ? AND type IN ('post', 'page') AND ${PUBLISHED_SQL} ORDER BY id ASC LIMIT ?`,
+      )
+      .bind(lastId, chunkSize)
+      .all<PublishedEntryRow>();
+    const page = (pageRes.results ?? []) as PublishedEntryRow[];
+    if (page.length === 0) break;
+    for (const row of page) entries.push(row);
+    if (page.length < chunkSize) break;
+    lastId = page[page.length - 1]!.id;
+  }
+  return entries;
+}
 
 export function collectHintEntryIds(hint: MirrorMutationHint): number[] {
   const raw = hint.entryIds?.length ? hint.entryIds : hint.entryId ? [hint.entryId] : [];
@@ -68,9 +96,7 @@ export function applyTagPlanRows(params: {
 
 export async function loadCategorySlugs(db: D1Database): Promise<string[]> {
   try {
-    const res = await db
-      .prepare("SELECT slug FROM categories ORDER BY sort_order ASC, id ASC")
-      .all<{ slug: string }>();
+    const res = await db.prepare("SELECT slug FROM categories").all<{ slug: string }>();
     return (res.results ?? []).map((r) => r.slug).filter(Boolean);
   } catch (err) {
     if (isMissingTableError(err)) return [];
@@ -86,4 +112,47 @@ export async function loadMomentsCount(db: D1Database): Promise<number> {
     if (isMissingTableError(err)) return 0;
     throw err;
   }
+}
+
+export async function loadPluginMirrorPaths(
+  env: RinEnv,
+  db: D1Database,
+  site: PublicSiteConfig,
+  pluginId?: string,
+): Promise<string[]> {
+  try {
+    const webHost = (await import("@openrin/web-host")) as {
+      collectPluginMirrorPaths?: (
+        env: RinEnv,
+        db: D1Database,
+        site: PublicSiteConfig,
+        options?: { pluginId?: string },
+      ) => Promise<string[]>;
+    };
+    if (typeof webHost.collectPluginMirrorPaths !== "function") return [];
+    const result = pluginId
+      ? await webHost.collectPluginMirrorPaths(env, db, site, { pluginId })
+      : await webHost.collectPluginMirrorPaths(env, db, site);
+    return Array.isArray(result)
+      ? result.filter((p): p is string => typeof p === "string" && p.startsWith("/"))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function retainPluginKeys(
+  prevPluginKeys: Readonly<Record<string, string[]>> | undefined,
+  activeKeys: ReadonlySet<string>,
+): Record<string, string[]> | undefined {
+  if (!prevPluginKeys) return undefined;
+  let retained: Record<string, string[]> | undefined;
+  for (const [id, keys] of Object.entries(prevPluginKeys)) {
+    const live = keys.filter((k) => activeKeys.has(k));
+    if (live.length > 0) {
+      if (!retained) retained = {};
+      retained[id] = live;
+    }
+  }
+  return retained;
 }

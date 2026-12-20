@@ -22,6 +22,7 @@ export interface MirrorSyncTaskData {
   chunkIndex?: number;
   totalChunks?: number;
   paths?: string[];
+  prevHashes?: Record<string, string>;
   totalPaths?: number;
   initialOffset?: number;
   r2Cache?: R2CacheConfig;
@@ -92,7 +93,7 @@ export async function processMirrorSyncMessages(
       : hint.entryId
         ? [hint.entryId]
         : [];
-    const key = `${origin}|${hint.scope}|${normalizedIds.join(",")}`;
+    const key = `${origin}|${hint.scope}|${hint.pluginId ?? ""}|${normalizedIds.join(",")}`;
     const existing = deduped.get(key);
     if (existing) {
       if (data.d1Bookmark) existing.d1Bookmark = data.d1Bookmark;

@@ -38,6 +38,7 @@ declare module "@openrin/i18n" {
     readonly "friends.title": true;
     readonly "friends.subtitle": true;
     readonly "friends.empty": true;
+    readonly "friends.unreachable": true;
     readonly "friends.applyTitle": true;
     readonly "search.title": true;
     readonly "search.subtitle": true;
@@ -78,11 +79,13 @@ export interface AuthorSummaryDTO {
 export interface EntrySummaryDTO {
   id: number;
   slug: string;
+  path?: string;
   type: "post" | "page";
   status: "draft" | "published" | "archived";
   pinned: boolean;
   listed: boolean;
   coverImage: string | null;
+  coverBlurhash?: string | null;
   publishedAt: string | null;
   updatedAt: string;
   author: AuthorSummaryDTO;
@@ -136,6 +139,7 @@ export interface MomentDTO {
   contentMd: string;
   renderedHtml: string;
   media: string[];
+  mediaBlurhashes?: Record<string, string>;
   createdAt: string;
   updatedAt: string;
 }

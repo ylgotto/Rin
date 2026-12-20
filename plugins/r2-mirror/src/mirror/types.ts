@@ -2,14 +2,15 @@ import type { R2CacheConfig } from "@openrin/contracts";
 import type { RinEnv } from "@openrin/server";
 
 export const MANIFEST_KEY = "_rin_mirror_manifest.json";
+export const SUMMARY_KEY = "_rin_mirror_summary.json";
 export const PROGRESS_KEY = "_rin_mirror_progress.json";
 export const MIRROR_DIRTY_KEY = "_rin_mirror_dirty.json";
 export const DEPLOY_NONCE_KEY = "_rin_mirror_deploy_nonce.json";
 export const ASSETS_HASH_KEY = "_rin_mirror_assets_hash.json";
 export const DEPLOY_NONCE_HEADER = "X-Rin-Deploy-Nonce";
 export const JOB_PLAN_PREFIX = "_rin_mirror_job_";
-export const MIRROR_BATCH_SIZE = 24;
-export const CONCURRENCY = 24;
+export const MIRROR_BATCH_SIZE = 6;
+export const CONCURRENCY = 4;
 export const PUBLISHED_SQL =
   "status = 'published' AND (published_at IS NULL OR published_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
 
@@ -18,7 +19,7 @@ export function resolveMirrorBatchSize(env?: RinEnv): number {
   if (raw === undefined || raw === null || raw === "") return MIRROR_BATCH_SIZE;
   const parsed = Number.parseInt(String(raw), 10);
   if (!Number.isFinite(parsed)) return MIRROR_BATCH_SIZE;
-  return Math.max(8, Math.min(64, parsed));
+  return Math.max(2, Math.min(32, parsed));
 }
 
 export function mirrorJobPlanKey(jobId: string): string {
@@ -42,6 +43,8 @@ export interface MirrorSyncResult {
   ok: true;
   scope: string;
   written: number;
+  unchanged?: number;
+  failed?: number;
   deleted: number;
   purged: number;
   durationMs: number;
@@ -49,15 +52,24 @@ export interface MirrorSyncResult {
 }
 
 export interface MirrorMutationHint {
-  scope: "none" | "entry" | "comment" | "moments" | "friends" | "full";
+  scope: "none" | "entry" | "comment" | "moments" | "friends" | "plugin" | "full";
   entryId?: number;
   entryIds?: number[];
+  pluginId?: string;
 }
 
 export interface MirrorManifest {
   epoch: number;
   keys: string[];
   entryKeys: Record<string, string[]>;
+  pluginKeys?: Record<string, string[]>;
+  hashes?: Record<string, string>;
+}
+
+export interface MirrorSummary {
+  epoch: number;
+  pageCount: number;
+  updatedAt: string;
 }
 
 export interface MirrorDirtyMarker {
@@ -71,6 +83,8 @@ export interface PublishedEntryRow {
   slug: string;
   type: "post" | "page";
   listed: number;
+  published_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface MirrorJobPlan {
@@ -83,6 +97,8 @@ export interface MirrorJobPlan {
   writtenKeys: string[];
   baseKeys: string[];
   entryKeys: Record<string, string[]>;
+  pluginKeys?: Record<string, string[]>;
+  prevHashes?: Record<string, string>;
   r2Cache?: R2CacheConfig;
   totalChunks?: number;
   totalPaths?: number;
@@ -92,6 +108,9 @@ export interface MirrorJobPlan {
 export interface MirrorChunkReceipt {
   chunkIndex: number;
   writtenKeys: string[];
+  unchangedKeys?: string[];
+  failedKeys?: string[];
+  hashes?: Record<string, string>;
   processed: number;
 }
 
@@ -101,6 +120,7 @@ export interface MirrorRenderBatchPayload {
   chunkIndex?: number;
   totalChunks?: number;
   paths?: string[];
+  prevHashes?: Record<string, string>;
   totalPaths?: number;
   initialOffset?: number;
   startedAt?: string;

@@ -7,6 +7,9 @@ import {
 } from "@openrin/blog-core";
 import type { MomentDTO, MomentTranslationsMap } from "@openrin/blog-core/contracts";
 import {
+  extractBlurHashFragmentFromUrl,
+  lookupBlurHashForUrl,
+  type MediaBlurHashLookup,
   type MediaVariantsLookup,
   type PublicSiteConfig,
   rewriteResponsiveImagesInHtml,
@@ -38,6 +41,16 @@ export type VariantsFetcher = (
   urls: Iterable<string | null | undefined>,
 ) => Promise<MediaVariantsLookup>;
 
+export type BlurHashesFetcher = (
+  db: FastD1Client,
+  urls: Iterable<string | null | undefined>,
+) => Promise<MediaBlurHashLookup>;
+
+export type MediaMetadataFetcher = (
+  db: FastD1Client,
+  urls: Iterable<string | null | undefined>,
+) => Promise<{ variantsByUrl: MediaVariantsLookup; blurhashByUrl: MediaBlurHashLookup }>;
+
 export async function fetchMomentsPageFast(
   d1: D1Database,
   options?: {
@@ -45,6 +58,9 @@ export async function fetchMomentsPageFast(
     offset?: number;
     preloadedSite?: PublicSiteConfig;
     fetchVariants?: VariantsFetcher | null;
+    fetchBlurHashes?: BlurHashesFetcher | null;
+    fetchMediaMetadata?: MediaMetadataFetcher | null;
+    includeSite?: boolean;
   },
 ): Promise<{
   site: PublicSiteConfig;
@@ -53,9 +69,11 @@ export async function fetchMomentsPageFast(
   const limit = options?.limit ?? 50;
   const offset = options?.offset ?? 0;
   const preloadedSite = options?.preloadedSite;
+  const includeSite = options?.includeSite ?? true;
+  const needSiteBatch = includeSite && !preloadedSite;
   const session = getReadSession(d1);
   const stmts: D1PreparedStatement[] = [];
-  if (!preloadedSite) appendSiteBatch(session, stmts);
+  if (needSiteBatch) appendSiteBatch(session, stmts);
   stmts.push(
     session
       .prepare(
@@ -66,8 +84,9 @@ export async function fetchMomentsPageFast(
   );
   try {
     const results = await session.batch(stmts);
-    const idx = preloadedSite ? 0 : SITE_BATCH_STMT_COUNT;
-    const rawSite = preloadedSite ?? parseSiteBatch(results);
+    const idx = needSiteBatch ? SITE_BATCH_STMT_COUNT : 0;
+    const rawSite =
+      preloadedSite ?? (needSiteBatch ? parseSiteBatch(results) : DEFAULT_PUBLIC_SITE_CONFIG);
     const momentRows = (results[idx]?.results ?? []) as RawMomentRow[];
     const countRow = (results[idx + 1]?.results?.[0] ?? null) as { total?: number } | null;
     const total = Number(countRow?.total ?? momentRows.length);
@@ -79,19 +98,36 @@ export async function fetchMomentsPageFast(
     });
 
     let variantsByUrl: MediaVariantsLookup = new Map();
-    if (options?.fetchVariants) {
-      const urls: Array<string | null | undefined> = preloadedSite
-        ? []
-        : [rawSite.siteAvatar, rawSite.siteFavicon];
+    let blurhashByUrl: MediaBlurHashLookup = new Map();
+    if (options?.fetchMediaMetadata || options?.fetchVariants || options?.fetchBlurHashes) {
+      const urls: Array<string | null | undefined> = needSiteBatch
+        ? [rawSite.siteAvatar, rawSite.siteFavicon]
+        : [];
       for (const { r, translations, rawMedia } of parsedMoments) {
         urls.push(r.avatar_url, ...rawMedia, ...extractImageUrlsFromHtml(r.rendered_html));
         for (const tr of Object.values(translations)) {
           if (tr?.renderedHtml) urls.push(...extractImageUrlsFromHtml(tr.renderedHtml));
         }
       }
-      variantsByUrl = await options.fetchVariants(session, urls);
+      if (options.fetchMediaMetadata) {
+        const meta = await options.fetchMediaMetadata(session, urls);
+        variantsByUrl = meta.variantsByUrl;
+        blurhashByUrl = meta.blurhashByUrl;
+      } else {
+        const [variants, blurhashes] = await Promise.all([
+          options.fetchVariants ? options.fetchVariants(session, urls) : Promise.resolve(new Map()),
+          options.fetchBlurHashes
+            ? options.fetchBlurHashes(session, urls)
+            : Promise.resolve(new Map()),
+        ]);
+        variantsByUrl = variants;
+        blurhashByUrl = blurhashes;
+      }
     }
-    const site = preloadedSite ?? parseSiteBatch(results, variantsByUrl);
+    const site =
+      preloadedSite ??
+      (needSiteBatch ? parseSiteBatch(results, variantsByUrl) : DEFAULT_PUBLIC_SITE_CONFIG);
+    const blurhashEnabled = site.blurhashEnabled !== false;
 
     return {
       site,
@@ -99,14 +135,31 @@ export async function fetchMomentsPageFast(
         const items: MomentDTO[] = parsedMoments.map(({ r, translations, rawMedia }) => {
           const localized = locale ? translations[locale] : undefined;
           const rawHtml = localized?.contentMd ? localized.renderedHtml : r.rendered_html;
+          const mediaBlurhashes: Record<string, string> = {};
+          const media = rawMedia.map((u) => {
+            const resolved = resolveVariantUrlOrOriginal(u, "md", variantsByUrl) ?? u;
+            if (blurhashEnabled) {
+              const hash =
+                lookupBlurHashForUrl(u, blurhashByUrl)?.blurhash?.trim() ||
+                extractBlurHashFragmentFromUrl(u)?.blurhash?.trim();
+              if (hash) {
+                mediaBlurhashes[resolved] = hash;
+              }
+            }
+            return resolved;
+          });
           return {
             id: r.id,
             authorId: r.author_id,
             authorName: r.display_name,
             authorAvatar: resolveVariantUrlOrOriginal(r.avatar_url, "xs", variantsByUrl),
             contentMd: localized?.contentMd ? localized.contentMd : r.content_md,
-            renderedHtml: rewriteResponsiveImagesInHtml(rawHtml, "md", variantsByUrl),
-            media: rawMedia.map((u) => resolveVariantUrlOrOriginal(u, "md", variantsByUrl) ?? u),
+            renderedHtml: rewriteResponsiveImagesInHtml(rawHtml, "md", variantsByUrl, {
+              blurhashLookup: blurhashByUrl,
+              blurhashEnabled,
+            }),
+            media,
+            ...(Object.keys(mediaBlurhashes).length > 0 ? { mediaBlurhashes } : {}),
             translations,
             createdAt: r.created_at,
             updatedAt: r.updated_at,

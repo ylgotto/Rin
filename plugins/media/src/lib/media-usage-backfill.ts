@@ -1,6 +1,19 @@
+import type { MediaReferenceKind } from "@openrin/contracts";
+import { batchStatements } from "@openrin/db";
 import type { RinEnv } from "@openrin/server";
 import { enqueueTask } from "@openrin/server/task-queue";
-import { compactExcerpt, extractReferencedMediaKeys } from "./media-refs.ts";
+import {
+  type LiveLightweightMediaRef,
+  queryLiveLightweightMediaRefs,
+  SETTING_KEY_TO_KIND,
+} from "./media-live-refs.ts";
+import {
+  buildMultiRowMediaRefInsertStatements,
+  compactExcerpt,
+  extractReferencedMediaKeys,
+} from "./media-refs.ts";
+
+export { SETTING_KEY_TO_KIND };
 
 const BACKFILL_SETTINGS_KEY = "media.refs_backfilling";
 const INDEXED_SETTINGS_KEY = "media.refs_indexed";
@@ -8,67 +21,28 @@ const MEDIA_BACKFILL_TASK = "media:backfill-refs";
 
 export type MediaBackfillStage = "light" | "moments" | "comments" | "entries";
 
-async function indexLightweightTables(rawDb: D1Database): Promise<D1PreparedStatement[]> {
-  const [friendsRes, usersRes, settingsRes] = await rawDb.batch([
-    rawDb.prepare("SELECT id, name, avatar_url FROM friends WHERE avatar_url != ''"),
-    rawDb.prepare(
-      "SELECT id, username, display_name, avatar_url FROM users WHERE avatar_url IS NOT NULL AND avatar_url != ''",
-    ),
-    rawDb.prepare(
-      "SELECT key, value_json FROM site_settings WHERE key IN ('site.avatar', 'site.favicon', 'site.footer', 'friends.notice')",
-    ),
-  ]);
+export type BackfillRefRecord = LiveLightweightMediaRef;
 
-  const stmts: D1PreparedStatement[] = [rawDb.prepare("DELETE FROM media_references")];
-  const insert = (key: string, kind: string, id: number, label: string) =>
-    rawDb
-      .prepare(
-        "INSERT OR IGNORE INTO media_references (media_key, ref_kind, ref_id, ref_label) VALUES (?, ?, ?, ?)",
-      )
-      .bind(key, kind, id, label);
+export function insertMediaRefStmt(
+  rawDb: D1Database,
+  key: string,
+  kind: MediaReferenceKind,
+  id: number,
+  label: string,
+): D1PreparedStatement {
+  return rawDb
+    .prepare(
+      "INSERT OR IGNORE INTO media_references (media_key, ref_kind, ref_id, ref_label) VALUES (?, ?, ?, ?)",
+    )
+    .bind(key, kind, id, label);
+}
 
-  const settingKind: Record<string, string> = {
-    "site.avatar": "site_avatar",
-    "site.favicon": "site_favicon",
-    "site.footer": "site_footer",
-    "friends.notice": "friends_notice",
-  };
-
-  for (const f of (friendsRes?.results ?? []) as Array<{
-    id: number;
-    name: string;
-    avatar_url: string;
-  }>) {
-    for (const k of extractReferencedMediaKeys([f.avatar_url])) {
-      stmts.push(insert(k, "friend", f.id, f.name));
-    }
-  }
-  for (const u of (usersRes?.results ?? []) as Array<{
-    id: number;
-    username: string;
-    display_name: string;
-    avatar_url: string;
-  }>) {
-    const label = u.display_name || u.username;
-    for (const k of extractReferencedMediaKeys([u.avatar_url])) {
-      stmts.push(insert(k, "user_avatar", u.id, label));
-    }
-  }
-  for (const s of (settingsRes?.results ?? []) as Array<{ key: string; value_json: string }>) {
-    const kind = settingKind[s.key] ?? "setting";
-    for (const k of extractReferencedMediaKeys([s.value_json])) {
-      stmts.push(insert(k, kind, 0, s.key));
-    }
-  }
-  return stmts;
+export async function collectLightweightMediaRefs(rawDb: D1Database): Promise<BackfillRefRecord[]> {
+  return queryLiveLightweightMediaRefs(rawDb);
 }
 
 async function flushStatements(rawDb: D1Database, stmts: D1PreparedStatement[]): Promise<void> {
-  for (let i = 0; i < stmts.length; i += 50) {
-    const slice = stmts.slice(i, i + 50);
-    if (slice.length === 1) await slice[0]!.run();
-    else await rawDb.batch(slice);
-  }
+  if (stmts.length > 0) await batchStatements(rawDb, stmts, 50);
 }
 
 export async function runMediaRefsBackfillChunk(
@@ -77,36 +51,48 @@ export async function runMediaRefsBackfillChunk(
   offset: number,
   batchSize = 10,
   stage: MediaBackfillStage = "light",
+  afterId?: number,
 ): Promise<{ done: boolean; processedEntries: number }> {
   const safeOffset = Math.max(0, Math.floor(offset));
+  const useKeyset = typeof afterId === "number" && Number.isFinite(afterId) && afterId >= 0;
+  const safeAfterId = useKeyset ? Math.floor(afterId) : 0;
   const safeLimit = Math.max(1, Math.min(50, Math.floor(batchSize)));
-  const insert = (key: string, kind: string, id: number, label: string) =>
-    rawDb
-      .prepare(
-        "INSERT OR IGNORE INTO media_references (media_key, ref_kind, ref_id, ref_label) VALUES (?, ?, ?, ?)",
-      )
-      .bind(key, kind, id, label);
+  const rowsToInsert: Array<{ key: string; kind: MediaReferenceKind; id: number; label: string }> =
+    [];
 
   if (stage === "light") {
-    const stmts = await indexLightweightTables(rawDb);
+    const refs = await collectLightweightMediaRefs(rawDb);
+    const stmts: D1PreparedStatement[] = [
+      rawDb.prepare("DELETE FROM media_references"),
+      ...buildMultiRowMediaRefInsertStatements(
+        rawDb,
+        refs.map((r) => ({ key: r.mediaKey, kind: r.kind, id: r.id, label: r.label })),
+      ),
+    ];
     await flushStatements(rawDb, stmts);
     await enqueueTask(env, {
       type: MEDIA_BACKFILL_TASK,
-      data: { stage: "moments", offset: 0, batchSize: 20 },
+      data: { stage: "moments", offset: 0, afterId: 0, batchSize: 20 },
     });
     return { done: false, processedEntries: 0 };
   }
 
   if (stage === "moments") {
     const momentLimit = Math.max(1, Math.min(50, Math.floor(batchSize || 20)));
-    const momentsRes = await rawDb
-      .prepare(
-        "SELECT id, content_md, media_json, translations_json FROM moments ORDER BY id ASC LIMIT ? OFFSET ?",
-      )
-      .bind(momentLimit, safeOffset)
-      .all<{ id: number; content_md: string; media_json: string; translations_json: string }>();
+    const momentsRes = useKeyset
+      ? await rawDb
+          .prepare(
+            "SELECT id, content_md, media_json, translations_json FROM moments WHERE id > ? ORDER BY id ASC LIMIT ?",
+          )
+          .bind(safeAfterId, momentLimit)
+          .all<{ id: number; content_md: string; media_json: string; translations_json: string }>()
+      : await rawDb
+          .prepare(
+            "SELECT id, content_md, media_json, translations_json FROM moments ORDER BY id ASC LIMIT ? OFFSET ?",
+          )
+          .bind(momentLimit, safeOffset)
+          .all<{ id: number; content_md: string; media_json: string; translations_json: string }>();
     const moments = momentsRes.results ?? [];
-    const stmts: D1PreparedStatement[] = [];
     for (const m of moments) {
       const label = compactExcerpt(m.content_md) || `#${m.id}`;
       for (const k of extractReferencedMediaKeys([
@@ -114,52 +100,74 @@ export async function runMediaRefsBackfillChunk(
         m.media_json,
         m.translations_json,
       ])) {
-        stmts.push(insert(k, "moment", m.id, label));
+        rowsToInsert.push({ key: k, kind: "moment", id: m.id, label });
       }
     }
-    await flushStatements(rawDb, stmts);
+    await flushStatements(rawDb, buildMultiRowMediaRefInsertStatements(rawDb, rowsToInsert));
     const hasMore = moments.length === momentLimit;
+    const nextAfterId = moments[moments.length - 1]?.id ?? safeAfterId;
     await enqueueTask(env, {
       type: MEDIA_BACKFILL_TASK,
       data: hasMore
-        ? { stage: "moments", offset: safeOffset + momentLimit, batchSize: momentLimit }
-        : { stage: "comments", offset: 0, batchSize: 20 },
+        ? {
+            stage: "moments",
+            offset: useKeyset ? 0 : safeOffset + momentLimit,
+            afterId: nextAfterId,
+            batchSize: momentLimit,
+          }
+        : { stage: "comments", offset: 0, afterId: 0, batchSize: 20 },
     });
     return { done: false, processedEntries: 0 };
   }
 
   if (stage === "comments") {
     const commentLimit = Math.max(1, Math.min(50, Math.floor(batchSize || 20)));
-    const commentsRes = await rawDb
-      .prepare(
-        "SELECT id, content FROM comments WHERE instr(content, '/blob/') > 0 OR instr(content, 'http') > 0 OR instr(content, 'uploads/') > 0 ORDER BY id ASC LIMIT ? OFFSET ?",
-      )
-      .bind(commentLimit, safeOffset)
-      .all<{ id: number; content: string }>();
+    const commentsRes = useKeyset
+      ? await rawDb
+          .prepare(
+            "SELECT id, content FROM comments WHERE id > ? AND (instr(content, '/blob/') > 0 OR instr(content, 'http') > 0 OR instr(content, 'uploads/') > 0) ORDER BY id ASC LIMIT ?",
+          )
+          .bind(safeAfterId, commentLimit)
+          .all<{ id: number; content: string }>()
+      : await rawDb
+          .prepare(
+            "SELECT id, content FROM comments WHERE instr(content, '/blob/') > 0 OR instr(content, 'http') > 0 OR instr(content, 'uploads/') > 0 ORDER BY id ASC LIMIT ? OFFSET ?",
+          )
+          .bind(commentLimit, safeOffset)
+          .all<{ id: number; content: string }>();
     const comments = commentsRes.results ?? [];
-    const stmts: D1PreparedStatement[] = [];
     for (const c of comments) {
       const label = compactExcerpt(c.content) || `#${c.id}`;
       for (const k of extractReferencedMediaKeys([c.content])) {
-        stmts.push(insert(k, "comment", c.id, label));
+        rowsToInsert.push({ key: k, kind: "comment", id: c.id, label });
       }
     }
-    await flushStatements(rawDb, stmts);
+    await flushStatements(rawDb, buildMultiRowMediaRefInsertStatements(rawDb, rowsToInsert));
     const hasMore = comments.length === commentLimit;
+    const nextAfterId = comments[comments.length - 1]?.id ?? safeAfterId;
     await enqueueTask(env, {
       type: MEDIA_BACKFILL_TASK,
       data: hasMore
-        ? { stage: "comments", offset: safeOffset + commentLimit, batchSize: commentLimit }
-        : { stage: "entries", offset: 0, batchSize: 10 },
+        ? {
+            stage: "comments",
+            offset: useKeyset ? 0 : safeOffset + commentLimit,
+            afterId: nextAfterId,
+            batchSize: commentLimit,
+          }
+        : { stage: "entries", offset: 0, afterId: 0, batchSize: 10 },
     });
     return { done: false, processedEntries: 0 };
   }
 
-  const stmts: D1PreparedStatement[] = [];
-  const entriesRes = await rawDb
-    .prepare("SELECT id, slug, cover_image FROM entries ORDER BY id ASC LIMIT ? OFFSET ?")
-    .bind(safeLimit, safeOffset)
-    .all<{ id: number; slug: string; cover_image: string | null }>();
+  const entriesRes = useKeyset
+    ? await rawDb
+        .prepare("SELECT id, slug, cover_image FROM entries WHERE id > ? ORDER BY id ASC LIMIT ?")
+        .bind(safeAfterId, safeLimit)
+        .all<{ id: number; slug: string; cover_image: string | null }>()
+    : await rawDb
+        .prepare("SELECT id, slug, cover_image FROM entries ORDER BY id ASC LIMIT ? OFFSET ?")
+        .bind(safeLimit, safeOffset)
+        .all<{ id: number; slug: string; cover_image: string | null }>();
   const entries = entriesRes.results ?? [];
 
   if (entries.length > 0) {
@@ -195,12 +203,14 @@ export async function runMediaRefsBackfillChunk(
         ...trs.map((t) => t.content_md || t.rendered_html),
       ];
       for (const k of extractReferencedMediaKeys(texts)) {
-        stmts.push(insert(k, "entry", entry.id, label));
+        rowsToInsert.push({ key: k, kind: "entry", id: entry.id, label });
       }
     }
   }
 
+  const stmts = buildMultiRowMediaRefInsertStatements(rawDb, rowsToInsert);
   const hasMore = entries.length === safeLimit;
+  const nextAfterId = entries[entries.length - 1]?.id ?? safeAfterId;
   if (!hasMore) {
     const nowIso = new Date().toISOString();
     stmts.push(
@@ -218,7 +228,12 @@ export async function runMediaRefsBackfillChunk(
   if (hasMore) {
     await enqueueTask(env, {
       type: MEDIA_BACKFILL_TASK,
-      data: { stage: "entries", offset: safeOffset + safeLimit, batchSize: safeLimit },
+      data: {
+        stage: "entries",
+        offset: useKeyset ? 0 : safeOffset + safeLimit,
+        afterId: nextAfterId,
+        batchSize: safeLimit,
+      },
     });
   }
 

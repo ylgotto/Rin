@@ -7,10 +7,8 @@ import {
 import { BUNDLED_MIGRATIONS } from "@openrin/db/migrations";
 import { createApiApp } from "@openrin/server";
 import { sha256Hex } from "@openrin/server/crypto";
-import {
-  BUNDLED_PLUGIN_MIGRATIONS,
-  BUNDLED_SERVER_PLUGINS,
-} from "../../.rin/generated/server-plugins.ts";
+import { BUNDLED_PLUGIN_MIGRATIONS } from "../../.rin/generated/plugin-migrations.ts";
+import { BUNDLED_SERVER_PLUGINS } from "../../.rin/generated/server-plugins.ts";
 import { createSqliteD1Mock } from "./d1-mock.ts";
 
 function createInstrumentedD1(sqlite: Database) {
@@ -146,7 +144,7 @@ async function setupBenchDb() {
     [now, now, now],
   );
   sqlite.run(
-    `INSERT INTO entry_translations (entry_id, locale, title, summary, content_md, rendered_html, plain_text, toc_json, features_json, render_version, render_mode, updated_at) VALUES (2, 'en', 'English Post', 'Summary 2', '# English Markdown', '<p>EN</p>', 'English only post without zh-CN translation.', '[]', '{}', 2, 'browser-full', ?)`,
+    `INSERT INTO entry_translations (entry_id, locale, title, summary, content_md, rendered_html, plain_text, toc_json, features_json, render_version, render_mode, updated_at) VALUES (2, 'en', 'English Post', 'Summary 2', '# English Markdown', '<p>EN</p>', 'English only post without zh-CN translation.', '[]', '{}', 2, 'edge-fallback', ?)`,
     [now],
   );
   sqlite.run(
@@ -232,12 +230,10 @@ describe("Plugin performance regressions", () => {
     expect(summaryRes.status).toBe(200);
     const summaryData = (await summaryRes.json()) as {
       outdatedCount: number;
-      fallbackCount: number;
       minCachedVersion: number | null;
       items: Array<{ contentMd: string }>;
     };
     expect(summaryData.outdatedCount).toBe(2);
-    expect(summaryData.fallbackCount).toBe(1);
     expect(summaryData.minCachedVersion).toBe(1);
     expect(summaryData.items.every((i) => i.contentMd === "")).toBe(true);
 

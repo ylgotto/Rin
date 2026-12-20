@@ -6,11 +6,8 @@ import { defineSsrPlugin } from "@openrin/plugin-kernel/ssr";
 import { themeClassic } from "@openrin/theme-classic";
 import type { RinTheme, ThemeSiteViewModel } from "@openrin/theme-sdk";
 import { Container, Text } from "@openrin/ui/ssr";
-import {
-  BUNDLED_FEATURE_MANIFESTS,
-  BUNDLED_SERVER_PLUGINS,
-  FORCED_MODULE_IDS,
-} from "../../.rin/generated/server-plugins.ts";
+import { BUNDLED_FEATURE_MANIFESTS } from "../../.rin/generated/feature-manifests.ts";
+import { BUNDLED_SERVER_PLUGINS, FORCED_MODULE_IDS } from "../../.rin/generated/server-plugins.ts";
 import {
   BUNDLED_SSR_PLUGINS,
   BUNDLED_THEME_METADATA_LIST,
@@ -315,25 +312,6 @@ describe("SSR Plugin System v2", () => {
           if (stmt.sqlText.includes("FROM entry_notices")) {
             return { results: [{ notice_text: "CC BY-SA 4.0 License" }] };
           }
-          if (stmt.sqlText.includes("FROM entry_translations")) {
-            return {
-              results: [
-                {
-                  locale: "en",
-                  title: "Hello Notice",
-                  summary: "Summary",
-                  content_md: "Body",
-                  rendered_html: "<p>EntryProseBody</p>",
-                  plain_text: "EntryProseBody",
-                  toc_json: "[]",
-                  features_json: "{}",
-                  render_version: 2,
-                  render_mode: "browser-full",
-                  ai_summary: null,
-                },
-              ],
-            };
-          }
           if (stmt.sqlText.includes("FROM entries e")) {
             return {
               results: [
@@ -351,6 +329,43 @@ describe("SSR Plugin System v2", () => {
                   username: "xeu",
                   display_name: "Xeu",
                   avatar_url: null,
+                  _translations_json: JSON.stringify([
+                    {
+                      entry_id: 9,
+                      locale: "en",
+                      title: "Hello Notice",
+                      summary: "Summary",
+                      rendered_html: "<p>EntryProseBody</p>",
+                      plain_len: 14,
+                      plain_bytes: 14,
+                      toc_json: "[]",
+                      features_json: "{}",
+                      render_version: 2,
+                      render_mode: "browser-full",
+                      ai_summary: null,
+                      sort_order: 0,
+                      id: 1,
+                    },
+                  ]),
+                },
+              ],
+            };
+          }
+          if (stmt.sqlText.includes("FROM entry_translations")) {
+            return {
+              results: [
+                {
+                  locale: "en",
+                  title: "Hello Notice",
+                  summary: "Summary",
+                  content_md: "Body",
+                  rendered_html: "<p>EntryProseBody</p>",
+                  plain_text: "EntryProseBody",
+                  toc_json: "[]",
+                  features_json: "{}",
+                  render_version: 2,
+                  render_mode: "browser-full",
+                  ai_summary: null,
                 },
               ],
             };

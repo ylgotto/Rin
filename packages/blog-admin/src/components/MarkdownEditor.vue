@@ -1,15 +1,10 @@
 <script setup lang="ts">
+import "@openrin/ui/styles/prose.less";
 import "../styles/editor.less";
 import { toastApiError, useAdminI18n } from "@openrin/admin-runtime";
-import {
-  buildMediaVariantsLookup,
-  type MediaAssetDTO,
-  type MediaVariantDTO,
-  rewriteResponsiveImagesInHtml,
-} from "@openrin/contracts";
 import { renderMarkdownEdgeSync } from "@openrin/markdown/browser";
 import { RinButton, RinFileUpload, RinRow } from "@openrin/ui";
-import { appendBlurHashFragment, encodeImageFileBlurHash } from "@openrin/ui/blurhash";
+import { appendBlurHashFragment } from "@openrin/ui/blurhash";
 import {
   Bold,
   Code,
@@ -25,6 +20,11 @@ import {
 } from "lucide-vue-next";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { adminMediaApi } from "../lib/media-api.ts";
+import { useProsePreview } from "../lib/use-prose-preview.ts";
+import {
+  handlePreviewImageError,
+  useResponsiveMediaPreview,
+} from "../lib/use-responsive-media-preview.ts";
 
 const props = defineProps<{
   modelValue: string;
@@ -38,47 +38,17 @@ const emit = defineEmits<{
 const { t } = useAdminI18n();
 
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
+const previewRef = ref<HTMLElement | null>(null);
 const viewMode = ref<"split" | "edit" | "preview">(window.innerWidth < 768 ? "edit" : "split");
 const previewHtml = ref("");
+const { run: runPreviewEnhancements } = useProsePreview(previewRef, {
+  isEnabled: () => viewMode.value !== "edit",
+});
 const isFullscreen = ref(false);
-const variantsByUrl = ref<Map<string, readonly MediaVariantDTO[]>>(new Map());
-let mediaFetchPromise: Promise<void> | null = null;
+const { ensureMediaVariantsLoaded, mergeUploadedAsset, rewriteHtml } =
+  useResponsiveMediaPreview("md");
 
-function syncVariantsFromAssets(items: readonly MediaAssetDTO[]) {
-  variantsByUrl.value = buildMediaVariantsLookup(items);
-}
-
-const initialMedia = adminMediaApi.peekMedia();
-if (initialMedia?.items?.length) {
-  syncVariantsFromAssets(initialMedia.items);
-}
-
-function ensureMediaVariantsLoaded() {
-  if (mediaFetchPromise) return;
-  mediaFetchPromise = adminMediaApi
-    .listMedia()
-    .then((res) => {
-      syncVariantsFromAssets(res.items);
-    })
-    .catch(() => {
-      mediaFetchPromise = null;
-    });
-}
-
-const renderedPreviewHtml = computed(() =>
-  rewriteResponsiveImagesInHtml(previewHtml.value, "md", variantsByUrl.value),
-);
-
-function handlePreviewImageError(event: Event) {
-  const target = event.target;
-  if (!(target instanceof HTMLImageElement)) return;
-  const orig = target.dataset.rinOriginalSrc;
-  if (!orig || target.dataset.rinFellBack === "1") return;
-  target.dataset.rinFellBack = "1";
-  target.removeAttribute("srcset");
-  target.removeAttribute("sizes");
-  target.src = orig;
-}
+const renderedPreviewHtml = computed(() => rewriteHtml(previewHtml.value));
 
 function toggleFullscreen() {
   isFullscreen.value = !isFullscreen.value;
@@ -91,18 +61,32 @@ function handleEscapeKey(ev: KeyboardEvent) {
 }
 
 let renderTimer: ReturnType<typeof setTimeout> | null = null;
+let previewDirty = true;
 
 function triggerPreview(source: string) {
+  if (viewMode.value === "edit") {
+    previewDirty = true;
+    return;
+  }
   const compiled = renderMarkdownEdgeSync(source, { allowStyleBlocks: true });
   previewHtml.value = compiled.renderedHtml;
+  previewDirty = false;
   if (compiled.renderedHtml.includes("<img")) {
     ensureMediaVariantsLoaded();
   }
 }
 
 function schedulePreview(source: string) {
-  if (renderTimer) clearTimeout(renderTimer);
+  if (renderTimer) {
+    clearTimeout(renderTimer);
+    renderTimer = null;
+  }
+  if (viewMode.value === "edit") {
+    previewDirty = true;
+    return;
+  }
   renderTimer = setTimeout(() => {
+    renderTimer = null;
     triggerPreview(source);
   }, 100);
 }
@@ -137,13 +121,77 @@ function handleInput(event: Event) {
   schedulePreview(text);
 }
 
+function indentSelection(outdent: boolean) {
+  const el = textareaRef.value;
+  if (!el) return;
+  const text = props.modelValue;
+  const from = el.selectionStart ?? text.length;
+  const to = el.selectionEnd ?? from;
+  const lineStart = text.lastIndexOf("\n", Math.max(0, from - 1)) + 1;
+  const lineEndIdx = text.indexOf("\n", to);
+  const blockEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
+  const block = text.slice(lineStart, blockEnd);
+  const lines = block.split("\n");
+  let firstDelta = 0;
+  let totalDelta = 0;
+  const nextLines = lines.map((line, idx) => {
+    if (outdent) {
+      const removed = line.startsWith("  ")
+        ? 2
+        : line.startsWith(" ") || line.startsWith("\t")
+          ? 1
+          : 0;
+      if (idx === 0) firstDelta = -removed;
+      totalDelta -= removed;
+      return line.slice(removed);
+    }
+    if (idx === 0) firstDelta = 2;
+    totalDelta += 2;
+    return `  ${line}`;
+  });
+  const nextText = `${text.slice(0, lineStart)}${nextLines.join("\n")}${text.slice(blockEnd)}`;
+  const nextFrom = Math.max(lineStart, from + firstDelta);
+  const nextTo = Math.max(nextFrom, to + totalDelta);
+  updateText(nextText, nextFrom, nextTo);
+}
+
+let escapeTabOnce = false;
+
+function clearEscapeTab() {
+  escapeTabOnce = false;
+}
+
 function handleEditorKeydown(event: KeyboardEvent) {
-  if (event.key === "Tab") {
-    event.preventDefault();
-    insertSnippet("  ", "");
+  if (event.key === "Escape") {
+    if (!isFullscreen.value) {
+      escapeTabOnce = true;
+    }
     return;
   }
+  if (event.key === "Tab") {
+    if (escapeTabOnce) {
+      escapeTabOnce = false;
+      return;
+    }
+    event.preventDefault();
+    indentSelection(event.shiftKey);
+    return;
+  }
+  if (event.key !== "Shift") {
+    escapeTabOnce = false;
+  }
+  // Keep Ctrl/Cmd+] to indent and Ctrl/Cmd+[ to outdent as alternatives to Tab / Shift+Tab.
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
+    if (event.key === "]") {
+      event.preventDefault();
+      indentSelection(false);
+      return;
+    }
+    if (event.key === "[") {
+      event.preventDefault();
+      indentSelection(true);
+      return;
+    }
     const key = event.key.toLowerCase();
     if (key === "b") {
       event.preventDefault();
@@ -160,21 +208,9 @@ function handleEditorKeydown(event: KeyboardEvent) {
 
 async function handleImageFile(file: File) {
   try {
-    const [{ item }, blurHashMeta] = await Promise.all([
-      adminMediaApi.uploadMedia(file),
-      encodeImageFileBlurHash(file).catch(() => null),
-    ]);
-    const cached = adminMediaApi.peekMedia();
-    if (cached?.items) {
-      syncVariantsFromAssets(cached.items);
-    } else if (item.variants?.length) {
-      const next = new Map(variantsByUrl.value);
-      for (const [k, v] of buildMediaVariantsLookup([item])) {
-        next.set(k, v);
-      }
-      variantsByUrl.value = next;
-    }
-    const targetUrl = blurHashMeta ? appendBlurHashFragment(item.url, blurHashMeta) : item.url;
+    const { item, blurhashMeta } = await adminMediaApi.uploadMedia(file);
+    mergeUploadedAsset(item);
+    const targetUrl = blurhashMeta ? appendBlurHashFragment(item.url, blurhashMeta) : item.url;
     insertSnippet(`![${file.name}](${targetUrl})`, "");
   } catch (err) {
     toastApiError(err, t("adminEditor.imageUploadFailed"));
@@ -204,8 +240,31 @@ function handleDrop(event: DragEvent) {
 
 onMounted(() => {
   window.addEventListener("keydown", handleEscapeKey);
-  triggerPreview(props.modelValue);
+  if (viewMode.value !== "edit") {
+    triggerPreview(props.modelValue);
+    void nextTick().then(runPreviewEnhancements);
+  } else {
+    previewDirty = true;
+  }
 });
+
+watch(viewMode, (mode) => {
+  if (mode !== "edit" && previewDirty) {
+    if (renderTimer) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
+    triggerPreview(props.modelValue);
+  }
+});
+
+watch(
+  [renderedPreviewHtml, viewMode],
+  () => {
+    runPreviewEnhancements();
+  },
+  { flush: "post" },
+);
 
 watch(
   () => props.modelValue,
@@ -278,11 +337,13 @@ onBeforeUnmount(() => {
         spellcheck="false"
         @input="handleInput"
         @keydown="handleEditorKeydown"
+        @blur="clearEscapeTab"
         @paste="handlePaste"
         @drop="handleDrop"
       />
       <div
         v-show="viewMode !== 'edit'"
+        ref="previewRef"
         class="admin-editor-preview rin-prose"
         @error.capture="handlePreviewImageError"
         v-html="renderedPreviewHtml"

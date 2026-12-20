@@ -4,12 +4,19 @@ export const r2MirrorAdmin = {
     mirrorBannerDesc:
       "检测到已绑定静态页面缓存存储桶（{{name}}），但尚未生成静态 HTML 缓存。点击下方按钮完成首次生成后，后续发布与编辑会自动增量更新。",
     mirrorStaleTitle: "静态页面缓存待刷新",
-    mirrorStaleBadge: "待刷新",
     mirrorStaleDesc:
       "主题、站点配置或模块等全站级改动已保存，但尚未同步到 R2 静态页面缓存。你可以先完成所有调整，再一次性全量刷新。",
     mirrorRebuildNow: "立即刷新静态缓存",
     mirrorRebuildRequiredToast:
       "改动已保存。全站级变更不会自动全量重建，完成全部调整后请点击右下角提示中的「立即刷新静态缓存」。",
+    mirrorUnifiedTitle: "内容渲染与静态缓存待更新",
+    mirrorUnifiedDesc: "检测到 {{count}} 篇文章使用了旧版渲染格式，将先更新内容再刷新静态缓存。",
+    mirrorUnifiedAction: "一键更新并刷新",
+    mirrorRerenderPreparing: "正在准备更新旧版渲染...",
+    mirrorRerenderProgress: "正在更新旧版渲染（{{done}}/{{total}}）",
+    mirrorRerenderHint: "完成后将自动刷新 R2 静态页面缓存，请勿关闭页面。",
+    mirrorRerenderPartialFailed: "已更新 {{completed}} 篇，{{failed}} 篇失败，已中止静态缓存刷新。",
+    mirrorRerenderFailed: "更新旧版渲染失败，已中止静态缓存刷新。",
     mirrorSection: "静态页面加速",
     r2CacheSection: "静态缓存策略",
     r2CacheSectionDesc:

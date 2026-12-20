@@ -12,6 +12,8 @@
   gap: 0.75rem;
   padding: 1.125rem 1.25rem;
   border-top: 1px solid rgb(var(--classic-border-rgb) / 0.08);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
 
   &:first-child {
     border-top: none;
@@ -107,6 +109,18 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
     max-width: 24rem;
   }
+}
+
+.classic-moment-media-cell {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  border-radius: 0.5rem;
+}
+
+.classic-moment-media-grid[data-layout="single"] .classic-moment-media-cell {
+  display: inline-block;
+  max-width: 100%;
 }
 
 .classic-moment-media {

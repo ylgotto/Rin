@@ -16,11 +16,8 @@ import {
   RinRow,
 } from "@openrin/ui";
 import { Copy, ExternalLink, FileWarning, RefreshCw, Trash2 } from "lucide-vue-next";
-import {
-  formatBytes,
-  UNEXPECTED_MEDIA_PAGE_SIZE,
-  useUnexpectedMedia,
-} from "./use-unexpected-media.ts";
+import { formatBytes } from "./media-formatters.ts";
+import { UNEXPECTED_MEDIA_PAGE_SIZE, useUnexpectedMedia } from "./use-unexpected-media.ts";
 
 const {
   t,
@@ -55,7 +52,7 @@ const {
             {{ t("adminMedia.unexpectedBanner", { backend: storageBackend.toUpperCase(), prefix: scannedPrefix }) }}
           </span>
           <span class="rin-text" data-size="xs" data-tone="muted">
-            {{ t("adminMedia.unexpectedCountSize", { count: rows.length, size: formatBytes(totalBytes) }) }}
+            {{ t("adminMedia.unexpectedCountSize", { count: rows.length, size: formatBytes(totalBytes, true) }) }}
             <template v-if="truncated"> {{ t("adminMedia.unexpectedTruncated") }}</template>
           </span>
         </RinColumn>
@@ -98,12 +95,13 @@ const {
         @click="batch.handleItemClick(item.id, $event)"
       >
         <RinRow :gap="3" align="center" justify="between" wrap>
-          <RinRow :gap="3" align="center" style="flex: 1 1 0%; min-width: 0;">
+          <RinRow :gap="3" align="center" style="flex: 1 1 14rem; min-width: 0;">
             <RinCheckbox
               v-if="batch.selecting.value"
               class="admin-select-checkbox"
               :model-value="batch.isSelected(item.id)"
               :disabled="batch.busy.value"
+              :aria-label="t('adminBatch.selectItem', { label: item.key })"
               @select="(checked, ev) => batch.toggleItem(item.id, checked, ev)"
             />
             <div class="admin-unexpected-thumb">
@@ -115,7 +113,7 @@ const {
                 {{ item.key }}
               </span>
               <RinRow :gap="2" align="center" wrap class="rin-text" data-size="xs" data-tone="muted">
-                <span>{{ formatBytes(item.sizeBytes) }}</span>
+                <span>{{ formatBytes(item.sizeBytes, true) }}</span>
                 <span>{{ item.guessedMimeType }}</span>
                 <span v-if="item.lastModified">{{ formatIsoDateTime(item.lastModified) }}</span>
               </RinRow>

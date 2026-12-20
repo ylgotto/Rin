@@ -1,6 +1,6 @@
 import type { ReorderFriendInput, ReorderFriendResponse } from "@openrin/blog-core/contracts";
 import { parseCacheEpochFromBatchResult, prepareCacheEpochBumpStatement } from "@openrin/core";
-import { chunkArray, type RinDatabase } from "@openrin/db";
+import { batchStatements, type RinDatabase } from "@openrin/db";
 import { AppError } from "@openrin/server/errors";
 import {
   generateKeyBetween,
@@ -9,11 +9,20 @@ import {
 } from "../lib/fractional-index.ts";
 
 export const FRIENDS_ORDER_BY =
-  "CASE WHEN rank_key = '' THEN 1 ELSE 0 END ASC, rank_key ASC, sort_order ASC, created_at DESC, id DESC";
+  "(rank_key = '') ASC, rank_key ASC, sort_order ASC, created_at DESC, id DESC";
 export const FRIENDS_LEGACY_ORDER_BY = "sort_order ASC, created_at DESC, id DESC";
+export const NEXT_APPEND_RANK_KEY_SQL =
+  "SELECT rank_key FROM friends WHERE rank_key != '' ORDER BY rank_key DESC LIMIT 1";
 
 const MAX_RANK_KEY_LENGTH = 32;
 const REBALANCE_BATCH_CHUNK = 80;
+
+export function computeNextAppendRankKey(lastKey: unknown): string {
+  const key = typeof lastKey === "string" ? lastKey : "";
+  return key && isValidOrderKey(key)
+    ? generateKeyBetween(key, null)
+    : generateKeyBetween(null, null);
+}
 
 export function isMissingRankKeyError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -22,13 +31,8 @@ export function isMissingRankKeyError(err: unknown): boolean {
 
 export async function resolveNextAppendRankKey(db: RinDatabase): Promise<string | null> {
   try {
-    const res = await db
-      .prepare("SELECT rank_key FROM friends WHERE rank_key != '' ORDER BY rank_key DESC LIMIT 1")
-      .first<{ rank_key?: string }>();
-    const lastKey = typeof res?.rank_key === "string" ? res.rank_key : "";
-    return lastKey && isValidOrderKey(lastKey)
-      ? generateKeyBetween(lastKey, null)
-      : generateKeyBetween(null, null);
+    const res = await db.prepare(NEXT_APPEND_RANK_KEY_SQL).first<{ rank_key?: string }>();
+    return computeNextAppendRankKey(res?.rank_key);
   } catch (err) {
     if (isMissingRankKeyError(err)) return null;
     throw err;
@@ -40,12 +44,12 @@ interface RankRow {
   rank_key: string;
 }
 
-function buildReorderedList(
-  rows: RankRow[],
-  target: RankRow,
+function buildReorderedList<T extends { id: number }>(
+  rows: T[],
+  target: T,
   beforeId: number | null,
   afterId: number | null,
-): RankRow[] {
+): T[] {
   const others = rows.filter((r) => r.id !== target.id);
   if (beforeId !== null) {
     const idx = others.findIndex((r) => r.id === beforeId);
@@ -59,6 +63,68 @@ function buildReorderedList(
   }
   others.push(target);
   return others;
+}
+
+function assertReorderTargets<T extends { id: number }>(
+  rows: T[],
+  id: number,
+  beforeId: number | null,
+  afterId: number | null,
+): T {
+  const target = rows.find((r) => r.id === id);
+  if (!target) throw new AppError("NOT_FOUND", 404, "friends.notFound");
+  if (
+    (beforeId !== null && !rows.some((r) => r.id === beforeId)) ||
+    (afterId !== null && !rows.some((r) => r.id === afterId))
+  ) {
+    throw new AppError("VALIDATION_ERROR", 400, "friends.invalidPayload");
+  }
+  return target;
+}
+
+async function commitRebalance(
+  db: RinDatabase,
+  updateStmts: D1PreparedStatement[],
+  nowIso: string,
+): Promise<number> {
+  updateStmts.push(prepareCacheEpochBumpStatement(db, nowIso));
+  const results = await batchStatements(db, updateStmts, REBALANCE_BATCH_CHUNK);
+  return parseCacheEpochFromBatchResult(
+    results[results.length - 1] as D1Result<{ value_json?: string }>,
+  );
+}
+
+async function reorderFriendLegacy(
+  db: RinDatabase,
+  input: ReorderFriendInput,
+): Promise<ReorderFriendResponse> {
+  const id = input.id;
+  const beforeId = input.beforeId ?? null;
+  const afterId = input.afterId ?? null;
+
+  const listRes = await db
+    .prepare(`SELECT id, sort_order FROM friends ORDER BY ${FRIENDS_LEGACY_ORDER_BY}`)
+    .all<{ id: number; sort_order: number }>();
+  const rows = (listRes.results ?? []).map((r) => ({
+    id: r.id,
+    sort_order: Number(r.sort_order ?? 0),
+  }));
+  const target = assertReorderTargets(rows, id, beforeId, afterId);
+  const ordered = buildReorderedList(rows, target, beforeId, afterId);
+  const nowIso = new Date().toISOString();
+  const updateStmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < ordered.length; i += 1) {
+    const row = ordered[i]!;
+    if (row.sort_order !== i) {
+      updateStmts.push(
+        db
+          .prepare("UPDATE friends SET sort_order = ?, updated_at = ? WHERE id = ?")
+          .bind(i, nowIso, row.id),
+      );
+    }
+  }
+  const cacheEpoch = await commitRebalance(db, updateStmts, nowIso);
+  return { ok: true, id, rankKey: "", rebalanced: true, cacheEpoch };
 }
 
 export async function reorderFriend(
@@ -77,21 +143,58 @@ export async function reorderFriend(
     throw new AppError("VALIDATION_ERROR", 400, "friends.invalidPayload");
   }
 
-  const listRes = await db
-    .prepare(`SELECT id, rank_key FROM friends ORDER BY ${FRIENDS_ORDER_BY}`)
-    .all<RankRow>();
-  const rows = listRes.results ?? [];
+  if (beforeId !== null && afterId !== null) {
+    try {
+      const fastRes = await db
+        .prepare("SELECT id, rank_key FROM friends WHERE id IN (?, ?, ?)")
+        .bind(id, beforeId, afterId)
+        .all<RankRow>();
+      const fastMap = new Map((fastRes.results ?? []).map((r) => [r.id, r.rank_key]));
+      const targetKey = fastMap.get(id);
+      const beforeKey = fastMap.get(beforeId);
+      const afterKey = fastMap.get(afterId);
+      if (
+        targetKey !== undefined &&
+        beforeKey !== undefined &&
+        afterKey !== undefined &&
+        isValidOrderKey(targetKey) &&
+        isValidOrderKey(beforeKey) &&
+        isValidOrderKey(afterKey) &&
+        beforeKey < afterKey
+      ) {
+        const nextKey = generateKeyBetween(beforeKey, afterKey);
+        if (nextKey.length <= MAX_RANK_KEY_LENGTH) {
+          const nowIso = new Date().toISOString();
+          const results = await db.batch([
+            db
+              .prepare("UPDATE friends SET rank_key = ?, updated_at = ? WHERE id = ?")
+              .bind(nextKey, nowIso, id),
+            prepareCacheEpochBumpStatement(db, nowIso),
+          ]);
+          const cacheEpoch = parseCacheEpochFromBatchResult(
+            results[1] as D1Result<{ value_json?: string }>,
+          );
+          return { ok: true, id, rankKey: nextKey, rebalanced: false, cacheEpoch };
+        }
+      }
+    } catch (err) {
+      if (isMissingRankKeyError(err)) return reorderFriendLegacy(db, input);
+      throw err;
+    }
+  }
 
-  const target = rows.find((r) => r.id === id);
-  if (!target) {
-    throw new AppError("NOT_FOUND", 404, "friends.notFound");
+  let rows: RankRow[];
+  try {
+    const listRes = await db
+      .prepare(`SELECT id, rank_key FROM friends ORDER BY ${FRIENDS_ORDER_BY}`)
+      .all<RankRow>();
+    rows = listRes.results ?? [];
+  } catch (err) {
+    if (isMissingRankKeyError(err)) return reorderFriendLegacy(db, input);
+    throw err;
   }
-  if (beforeId !== null && !rows.some((r) => r.id === beforeId)) {
-    throw new AppError("VALIDATION_ERROR", 400, "friends.invalidPayload");
-  }
-  if (afterId !== null && !rows.some((r) => r.id === afterId)) {
-    throw new AppError("VALIDATION_ERROR", 400, "friends.invalidPayload");
-  }
+
+  const target = assertReorderTargets(rows, id, beforeId, afterId);
 
   let needsRebalance = false;
   for (let i = 0; i < rows.length; i += 1) {
@@ -160,25 +263,6 @@ export async function reorderFriend(
     }
   }
 
-  const chunks = chunkArray(updateStmts, REBALANCE_BATCH_CHUNK);
-  let cacheEpoch = 0;
-  if (chunks.length === 0) {
-    const res = await db.batch([prepareCacheEpochBumpStatement(db, nowIso)]);
-    cacheEpoch = parseCacheEpochFromBatchResult(res[0] as D1Result<{ value_json?: string }>);
-  } else {
-    for (let i = 0; i < chunks.length; i += 1) {
-      const isLast = i === chunks.length - 1;
-      const batch = isLast
-        ? [...chunks[i]!, prepareCacheEpochBumpStatement(db, nowIso)]
-        : chunks[i]!;
-      const res = await db.batch(batch);
-      if (isLast) {
-        cacheEpoch = parseCacheEpochFromBatchResult(
-          res[res.length - 1] as D1Result<{ value_json?: string }>,
-        );
-      }
-    }
-  }
-
+  const cacheEpoch = await commitRebalance(db, updateStmts, nowIso);
   return { ok: true, id, rankKey: assignedKey, rebalanced: true, cacheEpoch };
 }

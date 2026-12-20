@@ -1,105 +1,120 @@
 <script setup lang="ts">
-import {
-  AdminBatchBar,
-  AdminBatchControls,
-  AdminListState,
-  AdminPagination,
-} from "@openrin/admin-ui";
+import "./media.less";
+import { AdminBatchBar, AdminBatchControls, AdminListState } from "@openrin/admin-ui";
 import {
   RinButton,
   RinCallout,
   RinColumn,
+  RinDialog,
   RinDropdownMenu,
   RinFileUpload,
   RinProgress,
   RinRow,
   RinSegmented,
 } from "@openrin/ui";
-import { Layers, Trash2 } from "lucide-vue-next";
+import { Layers, Sparkles, Trash2, Upload } from "lucide-vue-next";
+import { defineAsyncComponent } from "vue";
 import MediaAssetCard from "./MediaAssetCard.vue";
-import MediaVariantsDialog from "./MediaVariantsDialog.vue";
-import UnexpectedMediaSection from "./UnexpectedMediaSection.vue";
-import { ADMIN_MEDIA_PAGE_SIZE, type MediaFilterType, useMediaPage } from "./use-media-page.ts";
+import { type MediaFilterType, useMediaPage } from "./use-media-page.ts";
+
+const MediaBlurHashDialog = defineAsyncComponent(() => import("./MediaBlurHashDialog.vue"));
+const MediaVariantsDialog = defineAsyncComponent(() => import("./MediaVariantsDialog.vue"));
+const UnexpectedMediaSection = defineAsyncComponent(() => import("./UnexpectedMediaSection.vue"));
 
 const {
   t,
   uploading,
+  uploadDialogOpen,
   cleaning,
   compressing,
   compressDone,
   compressTotal,
   variantsDialogOpen,
   filter,
-  page,
+  hasMore,
   isAdminUser,
   filterOptions,
   assets,
   loading,
   hasLoaded,
   filteredAssets,
-  pagedAssets,
+  visibleAssets,
   batch,
   selectedCompressibleIds,
   activeVariantsAsset,
   pendingCompressCount,
   toolbarMenuItems,
-  goToPage,
+  loadMore,
   openVariantsDialog,
   runBatchCompress,
   handleFiles,
   copyMarkdown,
   confirmBatchDelete,
   handleBatchCompressSelected,
+  blurhashBackfill,
   getMediaMenuItems,
 } = useMediaPage();
 </script>
 
 <template>
   <RinColumn :gap="6" :class="{ 'admin-has-batch-bar': batch.hasSelection.value }">
-    <RinFileUpload
-      variant="dropzone"
-      accept="image/*"
-      multiple
-      :loading="uploading"
-      :label="uploading ? t('adminMedia.uploading') : t('adminMedia.uploadPrompt')"
-      @select="handleFiles"
-    />
-
-    <RinRow v-if="assets.length > 0 || isAdminUser" :gap="2" align="center" justify="between" wrap>
+    <RinRow :gap="2" align="center" justify="between" wrap>
       <RinSegmented
+        v-if="assets.length > 0 || isAdminUser"
         :model-value="filter"
         :options="filterOptions"
         @update:model-value="filter = $event as MediaFilterType"
       />
+      <span v-else />
 
-      <RinRow v-if="filter !== 'unexpected'" :gap="2" align="center" wrap>
-        <AdminBatchControls
-          :selecting="batch.selecting.value"
-          :total="pagedAssets.length"
-          :selected-count="batch.selectedCount.value"
-          :all-selected="batch.allSelected.value"
-          :some-selected="batch.someSelected.value"
-          :disabled="batch.effectiveBusy.value"
-          @enter="batch.enterSelection"
-          @exit="batch.exitSelection"
-          @toggle-all="batch.toggleAll"
-        />
+      <RinRow :gap="2" align="center" wrap>
         <RinButton
-          variant="secondary"
+          v-if="filter !== 'unexpected'"
           size="sm"
-          :disabled="compressing || cleaning || pendingCompressCount === 0"
-          @click="runBatchCompress(false)"
+          :disabled="uploading"
+          @click="uploadDialogOpen = true"
         >
-          <Layers :size="14" />
-          <span>
-            {{
-              compressing
-                ? t("adminMedia.compressingProgress", { done: compressDone, total: compressTotal })
-                : t("adminMedia.compressAll", { count: pendingCompressCount })
-            }}
-          </span>
+          <Upload :size="14" />
+          <span>{{ uploading ? t("adminMedia.uploading") : t("adminEditor.uploadImage") }}</span>
         </RinButton>
-        <RinDropdownMenu :items="toolbarMenuItems" :aria-label="t('common.moreActions')" />
+        <template v-if="filter !== 'unexpected' && (assets.length > 0 || isAdminUser)">
+          <AdminBatchControls
+            :selecting="batch.selecting.value"
+            :total="visibleAssets.length"
+            :selected-count="batch.selectedCount.value"
+            :all-selected="batch.allSelected.value"
+            :some-selected="batch.someSelected.value"
+            :disabled="batch.effectiveBusy.value"
+            @enter="batch.enterSelection"
+            @exit="batch.exitSelection"
+            @toggle-all="batch.toggleAll"
+          />
+          <RinButton
+            variant="secondary"
+            size="sm"
+            :disabled="compressing || cleaning || pendingCompressCount === 0"
+            @click="runBatchCompress(false)"
+          >
+            <Layers :size="14" />
+            <span>
+              {{
+                compressing
+                  ? t("adminMedia.compressingProgress", { done: compressDone, total: compressTotal })
+                  : t("adminMedia.compressAll", { count: pendingCompressCount })
+              }}
+            </span>
+          </RinButton>
+          <RinButton
+            variant="secondary"
+            size="sm"
+            :disabled="compressing || cleaning || blurhashBackfill.running.value"
+            @click="blurhashBackfill.openDialog()"
+          >
+            <Sparkles :size="14" />
+            <span>{{ t("adminMedia.blurhashAction") }}</span>
+          </RinButton>
+          <RinDropdownMenu :items="toolbarMenuItems" :aria-label="t('common.moreActions')" />
+        </template>
       </RinRow>
     </RinRow>
 
@@ -131,7 +146,7 @@ const {
       :gap="4"
     >
       <MediaAssetCard
-        v-for="asset in pagedAssets"
+        v-for="asset in visibleAssets"
         :key="asset.id"
         :asset="asset"
         :selecting="batch.selecting.value"
@@ -145,20 +160,63 @@ const {
       />
     </AdminListState>
 
-    <AdminPagination
-      v-if="filter !== 'unexpected'"
-      :page="page"
-      :page-size="ADMIN_MEDIA_PAGE_SIZE"
-      :total="filteredAssets.length"
-      :loading="loading"
-      @change="goToPage"
-    />
+    <RinRow
+      v-if="filter !== 'unexpected' && hasMore"
+      :gap="3"
+      align="center"
+      justify="center"
+      wrap
+    >
+      <span class="rin-text" data-size="xs" data-tone="muted">
+        {{
+          t("adminMedia.showingCount", {
+            shown: visibleAssets.length,
+            total: filteredAssets.length,
+          })
+        }}
+      </span>
+      <RinButton type="button" size="sm" variant="secondary" @click="loadMore">
+        {{ t("adminMedia.loadMore") }}
+      </RinButton>
+    </RinRow>
+
+    <RinDialog
+      v-model:open="uploadDialogOpen"
+      :title="t('adminEditor.uploadImage')"
+      size="md"
+    >
+      <RinFileUpload
+        variant="dropzone"
+        accept="image/*"
+        multiple
+        :loading="uploading"
+        :label="uploading ? t('adminMedia.uploading') : t('adminMedia.uploadPrompt')"
+        @select="handleFiles"
+      />
+    </RinDialog>
 
     <MediaVariantsDialog
+      v-if="variantsDialogOpen"
       v-model:open="variantsDialogOpen"
       :asset="activeVariantsAsset"
       :compressing="compressing || cleaning"
       @recompress="runBatchCompress(true, [$event.id])"
+    />
+
+    <MediaBlurHashDialog
+      v-if="blurhashBackfill.open.value"
+      v-model:open="blurhashBackfill.open.value"
+      :checking="blurhashBackfill.checking.value"
+      :running="blurhashBackfill.running.value"
+      :schema-ready="blurhashBackfill.schemaReady.value"
+      :total-missing="blurhashBackfill.totalMissing.value"
+      :done-count="blurhashBackfill.doneCount.value"
+      :updated-count="blurhashBackfill.updatedCount.value"
+      :failed-count="blurhashBackfill.failedCount.value"
+      :finished="blurhashBackfill.finished.value"
+      :progress-pct="blurhashBackfill.progressPct.value"
+      @start="void blurhashBackfill.startBackfill()"
+      @cancel="blurhashBackfill.requestCancel()"
     />
 
     <AdminBatchBar

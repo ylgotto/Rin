@@ -1,9 +1,11 @@
+import { resolveEffectiveTimeZone } from "@openrin/contracts/lite";
 import { buildLocalizedPath } from "@openrin/i18n/routing";
 import { cx } from "@openrin/jsx";
 import { RinImage, type ThemeSiteViewModel } from "@openrin/theme-sdk";
 import { Column, Icon, Row, Text } from "@openrin/ui/ssr";
 import { Folder, Lock } from "lucide";
 import { getClassicLabels } from "../labels.ts";
+import { formatDateInTz } from "../lib/format-time.ts";
 import type { EntrySummaryDTO } from "../types.ts";
 
 const MAX_CARD_TAGS = 4;
@@ -40,12 +42,21 @@ interface Props {
 
 export function FeedCard({ entry, site, variant }: Props) {
   const labels = getClassicLabels(site.locale);
-  const href = buildLocalizedPath(`/post/${entry.slug}`, site.locale, site.defaultLocale);
-  const publishedDate = (entry.publishedAt ?? entry.updatedAt).slice(0, 10);
-  const updatedDate = entry.updatedAt.slice(0, 10);
+  const href = buildLocalizedPath(
+    entry.path ?? `/post/${entry.slug}`,
+    site.locale,
+    site.defaultLocale,
+  );
+  const timezone = resolveEffectiveTimeZone(
+    (site as { timezone?: string }).timezone,
+    site.defaultLocale ?? site.locale,
+  );
+  const publishedDate = formatDateInTz(entry.publishedAt ?? entry.updatedAt, timezone);
+  const updatedDate = formatDateInTz(entry.updatedAt, timezone);
   const isEditorial = variant === "editorial";
   const showCover = site.themeSettings.showCoverInList !== false;
   const hasCover = showCover && Boolean(entry.coverImage);
+  const coverBlurhash = site.blurhashEnabled === false ? undefined : entry.coverBlurhash;
   const isLongSummary =
     !hasCover && Boolean(entry.summary) && isLongCoverlessSummary(entry.summary);
   const visibleTags = entry.tags.slice(0, MAX_CARD_TAGS);
@@ -53,16 +64,18 @@ export function FeedCard({ entry, site, variant }: Props) {
   return (
     <article class={cx("classic-card", isEditorial && "is-editorial", !hasCover && "is-coverless")}>
       {hasCover && entry.coverImage ? (
-        <a href={href} class="classic-card-cover-wrap" tabindex={-1}>
+        <div class="classic-card-cover-wrap" aria-hidden="true">
           <div class="classic-card-cover">
             <RinImage
               src={entry.coverImage}
-              alt={entry.title}
+              alt=""
               size="md"
               sizes="(max-width: 768px) 100vw, 420px"
+              blurhash={coverBlurhash}
+              blurhashMode={coverBlurhash ? "cover" : undefined}
             />
           </div>
-        </a>
+        </div>
       ) : null}
 
       <Column gap={2} class={cx("classic-card-body", isEditorial && "is-editorial")}>

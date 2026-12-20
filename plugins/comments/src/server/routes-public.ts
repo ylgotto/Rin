@@ -1,14 +1,16 @@
 import { PUBLIC_ENTRY_VIEWABLE_SQL } from "@openrin/blog-core";
-import type { CommentDTO } from "@openrin/blog-core/contracts";
 import {
   BLOG_SETTING_KEYS,
+  buildEntryPath,
   type CommentStatus,
   CreateCommentSchema,
+  DEFAULT_ENTRIES_CONFIG,
+  normalizePostPermalinkFormat,
+  type StoredEntriesConfig,
 } from "@openrin/blog-core/contracts";
 import type { InferOutput } from "@openrin/contracts";
 import { Router } from "@openrin/contracts/router";
-import { DEFAULT_I18N_SETTINGS, prepareCacheEpochBumpStatement, SETTING_KEYS } from "@openrin/core";
-import { prepInsert, type TableRow } from "@openrin/db";
+import { DEFAULT_I18N_SETTINGS, SETTING_KEYS } from "@openrin/core";
 import type { PluginRuntimeContext } from "@openrin/plugin-kernel/server";
 import type { StoredTurnstilePublic, TurnstileService } from "@openrin/plugin-turnstile/server";
 import type { RinEnv, ServerEnv } from "@openrin/server";
@@ -21,12 +23,15 @@ import {
   enqueuePublicCommentNotifications,
   type PublicCommentParentRow,
 } from "./comment-notifications.ts";
-import { mapPublicCommentRow, type PublicCommentRow, sanitizeUrl } from "./mappers.ts";
 import {
-  DEFAULT_COMMENTS_CONFIG,
-  normalizeCommentsConfig,
-  type StoredCommentsConfig,
-} from "./settings.ts";
+  buildCreatedCommentDto,
+  insertCommentRow,
+  pickEntryTitle,
+  resolveSiteOrigin,
+} from "./comment-write-helpers.ts";
+import { resolveCommentAvatar } from "./gravatar.ts";
+import { mapPublicCommentRow, type PublicCommentRow, sanitizeUrl } from "./mappers.ts";
+import { parseCommentsConfigJson } from "./settings.ts";
 
 export function createPublicCommentsRoutes(
   getTurnstile?: () => TurnstileService | undefined,
@@ -40,15 +45,22 @@ export function createPublicCommentsRoutes(
       throw new AppError("BAD_REQUEST", 400, "comments.validEntryIdRequired");
     }
 
-    const rowsRes = await c
-      .get("rawDb")
-      .prepare(
-        `SELECT c.*, u.display_name AS user_display_name, u.avatar_url AS user_avatar FROM comments c INNER JOIN entries e ON e.id = c.entry_id LEFT JOIN users u ON c.user_id = u.id WHERE c.entry_id = ? AND c.status = 'approved' AND ${PUBLIC_ENTRY_VIEWABLE_SQL} ORDER BY c.created_at ASC, c.id ASC`,
-      )
-      .bind(entryId)
-      .all<PublicCommentRow>();
+    const rawDb = c.get("rawDb");
+    const [rowsRes, cfgRes] = await rawDb.batch([
+      rawDb
+        .prepare(
+          `SELECT c.*, u.display_name AS user_display_name, u.avatar_url AS user_avatar FROM comments c INNER JOIN entries e ON e.id = c.entry_id LEFT JOIN users u ON c.user_id = u.id WHERE c.entry_id = ? AND c.status = 'approved' AND ${PUBLIC_ENTRY_VIEWABLE_SQL} ORDER BY c.created_at ASC, c.id ASC`,
+        )
+        .bind(entryId),
+      rawDb
+        .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
+        .bind(BLOG_SETTING_KEYS.COMMENTS_CONFIG),
+    ]);
+    const cfgRow = cfgRes?.results?.[0] as { value_json?: string } | undefined;
+    const commentsCfg = parseCommentsConfigJson(cfgRow?.value_json);
+    const rows = (rowsRes?.results ?? []) as PublicCommentRow[];
 
-    return c.json({ items: (rowsRes.results ?? []).map(mapPublicCommentRow) });
+    return c.json({ items: rows.map((r) => mapPublicCommentRow(r, commentsCfg)) });
   });
 
   app.post(
@@ -85,18 +97,17 @@ export function createPublicCommentsRoutes(
 
       const preStmts: D1PreparedStatement[] = [
         db
-          .prepare("SELECT key, value_json FROM site_settings WHERE key IN (?, ?, ?, ?, ?, ?)")
+          .prepare("SELECT key, value_json FROM site_settings WHERE key IN (?, ?, ?, ?, ?)")
           .bind(
             SETTING_KEYS.TURNSTILE_PUBLIC,
             SETTING_KEYS.TURNSTILE_SECRET,
             BLOG_SETTING_KEYS.COMMENTS_CONFIG,
-            SETTING_KEYS.WEBHOOK_CONFIG,
-            SETTING_KEYS.MODULES_STATES,
+            BLOG_SETTING_KEYS.ENTRIES_CONFIG,
             SETTING_KEYS.I18N_CONFIG,
           ),
         db
           .prepare(
-            `SELECT e.id, e.slug, e.type, e.status FROM entries e WHERE e.id = ? AND ${PUBLIC_ENTRY_VIEWABLE_SQL} LIMIT 1`,
+            `SELECT e.id, e.slug, e.type, e.status, e.published_at, e.updated_at FROM entries e WHERE e.id = ? AND ${PUBLIC_ENTRY_VIEWABLE_SQL} LIMIT 1`,
           )
           .bind(input.entryId),
         db
@@ -147,6 +158,8 @@ export function createPublicCommentsRoutes(
         slug: string;
         type: string;
         status: string;
+        published_at?: string | null;
+        updated_at?: string | null;
       } | null;
       if (!entry) {
         throw new AppError("NOT_FOUND", 404, "entries.publishedNotFound");
@@ -168,18 +181,10 @@ export function createPublicCommentsRoutes(
         locale: string;
         title: string;
       }>;
-      const entryTitle =
-        entryTranslations
-          .find((tr) => tr.locale === defaultLocale && tr.title.trim())
-          ?.title.trim() ||
-        entryTranslations.find((tr) => tr.title.trim())?.title.trim() ||
-        entry.slug;
+      const entryTitle = pickEntryTitle(entryTranslations, defaultLocale, entry.slug);
 
-      const commentsCfg = normalizeCommentsConfig(
-        safeJsonParse<Partial<StoredCommentsConfig>>(
-          settingsMap.get(BLOG_SETTING_KEYS.COMMENTS_CONFIG),
-          DEFAULT_COMMENTS_CONFIG,
-        ),
+      const commentsCfg = parseCommentsConfigJson(
+        settingsMap.get(BLOG_SETTING_KEYS.COMMENTS_CONFIG),
       );
 
       const ip =
@@ -207,58 +212,51 @@ export function createPublicCommentsRoutes(
         commentsCfg.requireApproval && !isAdmin ? "pending" : "approved";
       const safeWebsite = sanitizeUrl(input.guestWebsite) ?? "";
       const nowIso = new Date().toISOString();
+      const rawDb = c.get("rawDb");
 
-      const writeStmts: D1PreparedStatement[] = [
-        prepInsert(
-          db,
-          "comments",
-          {
-            entry_id: input.entryId,
-            user_id: user ? user.id : null,
-            parent_id: input.parentId ?? null,
-            guest_name: user ? user.displayName : input.guestName.trim(),
-            guest_email: user ? (user.email ?? "") : input.guestEmail.trim(),
-            guest_website: safeWebsite,
-            content: input.content.trim(),
-            status,
-            created_at: nowIso,
-            updated_at: nowIso,
-          },
-          { returning: true },
-        ),
-      ];
-      if (status === "approved") {
-        writeStmts.push(prepareCacheEpochBumpStatement(db, nowIso));
-      }
+      const { inserted: row } = await insertCommentRow({
+        db,
+        rawDb,
+        emit,
+        bumpEpoch: status === "approved",
+        row: {
+          entry_id: input.entryId,
+          user_id: user ? user.id : null,
+          parent_id: input.parentId ?? null,
+          guest_name: user ? user.displayName : input.guestName.trim(),
+          guest_email: user ? (user.email ?? "") : input.guestEmail.trim(),
+          guest_website: safeWebsite,
+          content: input.content.trim(),
+          status,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+      });
 
-      const writeResults = await db.batch(writeStmts);
-      const row = writeResults[0]?.results?.[0] as TableRow<"comments">;
-      await emit?.parallel(
-        "media:sync-references" as never,
-        {
-          db: c.get("rawDb"),
-          refKind: "comment",
-          refId: row.id,
-          refLabel: `#${row.id}`,
-          texts: [row.content],
-        } as never,
+      const dto = buildCreatedCommentDto(
+        row,
+        user ? user.displayName : row.guest_name,
+        resolveCommentAvatar(user?.avatarUrl, row.guest_email, commentsCfg),
+        Boolean(user),
       );
 
-      const dto: CommentDTO = {
-        id: row.id,
-        entryId: row.entry_id,
-        parentId: row.parent_id,
-        authorName: user ? user.displayName : row.guest_name,
-        authorAvatar: user?.avatarUrl ?? null,
-        authorWebsite: row.guest_website || null,
-        isRegisteredUser: Boolean(user),
-        content: row.content,
-        status: row.status as CommentStatus,
-        createdAt: row.created_at,
-      };
+      const entriesCfg = safeJsonParse<Partial<StoredEntriesConfig>>(
+        settingsMap.get(BLOG_SETTING_KEYS.ENTRIES_CONFIG),
+        DEFAULT_ENTRIES_CONFIG,
+      );
+      const pagePath = buildEntryPath(
+        {
+          id: entry.id,
+          slug: entry.slug,
+          type: entry.type,
+          publishedAt: entry.published_at,
+          updatedAt: entry.updated_at,
+        },
+        normalizePostPermalinkFormat(entriesCfg.postPermalinkFormat),
+      );
 
       if (resolveTaskQueue(c.env)) {
-        const siteOrigin = c.env.SITE_ORIGIN?.trim() || new URL(c.req.url).origin;
+        const siteOrigin = resolveSiteOrigin(c.env.SITE_ORIGIN, c.req.url);
         await enqueuePublicCommentNotifications(c.env, {
           dto,
           status,
@@ -266,6 +264,7 @@ export function createPublicCommentsRoutes(
           authorEmail: user ? (user.email ?? "") : input.guestEmail.trim(),
           authorUserId: user?.id ?? null,
           entrySlug: entry.slug,
+          entryPath: pagePath,
           entryTitle,
           entryType: entry.type,
           parentRow,
@@ -274,8 +273,6 @@ export function createPublicCommentsRoutes(
         });
       }
 
-      const rawDb = c.get("rawDb");
-      const pagePath = entry.type === "page" ? `/${entry.slug}` : `/post/${entry.slug}`;
       const rawCountry = ((c.req.raw as unknown as { cf?: { country?: string } }).cf?.country ?? "")
         .trim()
         .toUpperCase();

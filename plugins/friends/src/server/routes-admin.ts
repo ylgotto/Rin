@@ -21,6 +21,12 @@ import { cacheScopeMiddleware, setCacheScope } from "@openrin/server/cache-scope
 import { AppError, validateJson } from "@openrin/server/errors";
 import { enqueueTaskBatch } from "@openrin/server/task-queue";
 import { parseIdParam, parseOptionalPagination } from "@openrin/server/utils";
+import { RecompressFriendAvatarsSchema } from "../lib/avatar-compress-contracts.ts";
+import {
+  deleteFriendMediaRefsBatch,
+  isLocalAvatarCandidate,
+  syncFriendAvatarRef,
+} from "./friends-avatar-ops.ts";
 import {
   LOCALIZE_AVATARS_QUEUE_CHUNK,
   LOCALIZE_AVATARS_QUEUE_TASK,
@@ -28,6 +34,7 @@ import {
   localizeFriendAvatars,
 } from "./friends-avatars.ts";
 import { checkAllFriendsHealth } from "./friends-health.ts";
+import { recompressFriendAvatarsByIds } from "./friends-recompress.ts";
 import {
   FRIENDS_LEGACY_ORDER_BY,
   FRIENDS_ORDER_BY,
@@ -36,6 +43,12 @@ import {
   resolveNextAppendRankKey,
 } from "./friends-reorder.ts";
 import { toFriendDto, validateAvatarUrl, validateHttpUrl } from "./routes-public.ts";
+
+function normalizeOptionalRssUrl(raw: string | null | undefined): string | null | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw?.trim();
+  return trimmed ? validateHttpUrl(trimmed) : null;
+}
 
 export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
   const app = new Router<ServerEnv>();
@@ -47,17 +60,7 @@ export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
     id: number,
     name: string,
     avatarUrl?: string,
-  ) =>
-    emit?.parallel(
-      "media:sync-references" as never,
-      {
-        db: c.get("rawDb"),
-        refKind: "friend",
-        refId: id,
-        refLabel: name,
-        texts: avatarUrl ? [avatarUrl] : [],
-      } as never,
-    );
+  ) => syncFriendAvatarRef(c.get("rawDb"), emit, id, name, avatarUrl);
 
   app.get("/", async (c) => {
     const db = c.get("db");
@@ -99,11 +102,12 @@ export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
     const input = c.req.valid<InferOutput<typeof AdminFriendSchema>>("json");
     const siteUrl = validateHttpUrl(input.siteUrl);
     const avatarUrl = validateAvatarUrl(input.avatarUrl);
-    const rssUrl = input.rssUrl?.trim() ? validateHttpUrl(input.rssUrl.trim()) : null;
+    const rssUrl = normalizeOptionalRssUrl(input.rssUrl) ?? null;
     const nowIso = new Date().toISOString();
     const rankKey = await resolveNextAppendRankKey(db);
 
-    const results = await db.batch([
+    const checkMediaRef = !isLocalAvatarCandidate(avatarUrl);
+    const insertStmts: D1PreparedStatement[] = [
       prepInsert(
         db,
         "friends",
@@ -123,10 +127,19 @@ export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
         { returning: true },
       ),
       prepareCacheEpochBumpStatement(db, nowIso),
-    ]);
+    ];
+    if (checkMediaRef) {
+      insertStmts.push(
+        db.prepare("SELECT 1 AS hit FROM media_assets WHERE url = ? LIMIT 1").bind(avatarUrl),
+      );
+    }
+    const results = await db.batch(insertStmts);
 
     const row = results[0]?.results?.[0] as TableRow<"friends">;
-    await syncAvatarRefs(c, row.id, row.name, row.avatar_url);
+    const hasMatchedAsset = checkMediaRef ? Boolean(results[2]?.results?.[0]) : true;
+    if (hasMatchedAsset) {
+      await syncAvatarRefs(c, row.id, row.name, row.avatar_url);
+    }
     const cacheEpoch = parseCacheEpochFromBatchResult(
       results[1] as D1Result<{ value_json?: string }>,
     );
@@ -166,9 +179,9 @@ export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
       const status: FriendStatus = input.action === "approve" ? "approved" : "rejected";
       return rawDb
         .prepare(
-          `UPDATE friends SET status = ?, updated_at = ? WHERE id IN (${placeholders}) RETURNING id`,
+          `UPDATE friends SET status = ?, updated_at = ? WHERE id IN (${placeholders}) AND status != ? RETURNING id`,
         )
-        .bind(status, nowIso, ...chunk);
+        .bind(status, nowIso, ...chunk, status);
     });
 
     const batchResults = await rawDb.batch([...stmts, epochStmt]);
@@ -177,6 +190,9 @@ export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
       for (const row of (batchResults[i]?.results ?? []) as Array<{ id?: number }>) {
         if (typeof row.id === "number") affectedIds.push(row.id);
       }
+    }
+    if (input.action === "delete" && affectedIds.length > 0) {
+      await deleteFriendMediaRefsBatch(rawDb, affectedIds);
     }
     const cacheEpoch = parseCacheEpochFromBatchResult(
       batchResults[batchResults.length - 1] as D1Result<{ value_json?: string }> | undefined,
@@ -229,6 +245,33 @@ export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
     },
   );
 
+  app.post(
+    "/recompress-avatars",
+    validateJson(RecompressFriendAvatarsSchema, "friends.invalidBatchPayload"),
+    async (c) => {
+      const input = c.req.valid<InferOutput<typeof RecompressFriendAvatarsSchema>>("json");
+      const result = await recompressFriendAvatarsByIds(
+        {
+          db: c.get("db"),
+          rawDb: c.get("rawDb"),
+          env: c.env,
+          selfOrigin: new URL(c.req.url).origin,
+          uploaderId: c.get("user")?.id ?? null,
+          context: c,
+        },
+        { ids: input.ids, force: input.force, allowQueue: true, emit },
+      );
+      if (result.mode === "queue") {
+        setCacheScope(c, "none");
+        return c.json(result, 202);
+      }
+      if (result.mode === "browser" || (result.compressedCount ?? 0) === 0) {
+        setCacheScope(c, "none");
+      }
+      return c.json(result);
+    },
+  );
+
   app.patch("/:id", validateJson(UpdateFriendSchema, "friends.invalidUpdatePayload"), async (c) => {
     const id = parseIdParam(c, "id", "friends.invalidId");
     const db = c.get("db");
@@ -246,12 +289,7 @@ export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
           avatar_url:
             input.avatarUrl !== undefined ? validateAvatarUrl(input.avatarUrl) : undefined,
           site_url: input.siteUrl !== undefined ? validateHttpUrl(input.siteUrl) : undefined,
-          rss_url:
-            input.rssUrl !== undefined
-              ? input.rssUrl?.trim()
-                ? validateHttpUrl(input.rssUrl.trim())
-                : null
-              : undefined,
+          rss_url: normalizeOptionalRssUrl(input.rssUrl),
           status: input.status,
           sort_order: input.sortOrder,
         },
@@ -264,7 +302,9 @@ export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
     if (!updated) {
       throw new AppError("NOT_FOUND", 404, "friends.notFound");
     }
-    await syncAvatarRefs(c, updated.id, updated.name, updated.avatar_url);
+    if (input.avatarUrl !== undefined || input.name !== undefined) {
+      await syncAvatarRefs(c, updated.id, updated.name, updated.avatar_url);
+    }
     const cacheEpoch = parseCacheEpochFromBatchResult(
       results[1] as D1Result<{ value_json?: string }>,
     );
@@ -283,7 +323,7 @@ export function createAdminFriendsRoutes(emit?: PluginRuntimeContext["emit"]) {
     if (!deleted) {
       throw new AppError("NOT_FOUND", 404, "friends.notFound");
     }
-    await syncAvatarRefs(c, id, "");
+    await deleteFriendMediaRefsBatch(c.get("rawDb"), [id]);
 
     const cacheEpoch = parseCacheEpochFromBatchResult(
       results[1] as D1Result<{ value_json?: string }>,

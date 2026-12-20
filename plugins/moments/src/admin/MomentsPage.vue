@@ -1,11 +1,7 @@
 <script setup lang="ts">
 import "./moments.less";
-import {
-  AdminBatchBar,
-  AdminBatchControls,
-  AdminListState,
-  AdminPagination,
-} from "@openrin/admin-ui";
+import { AdminBatchBar, AdminBatchControls, AdminListState } from "@openrin/admin-ui";
+import { useProsePreview } from "@openrin/blog-admin";
 import { LOCALE_LABELS } from "@openrin/contracts";
 import {
   RinBadge,
@@ -19,24 +15,32 @@ import {
   RinRow,
 } from "@openrin/ui";
 import { Pencil, Plus, Trash2 } from "lucide-vue-next";
-import { ADMIN_MOMENTS_PAGE_SIZE, useMomentsPage } from "./use-moments-page.ts";
+import { ref, watch } from "vue";
+import { formatDateTimeInTz } from "../lib/format-time.ts";
+import { useMomentsPage } from "./use-moments-page.ts";
 
 const {
   t,
+  siteTimeZone,
   router,
-  page,
   total,
+  hasMore,
   items,
   loading,
+  loadingMore,
   hasLoaded,
   batch,
   renderMomentHtml,
   handlePreviewImageError,
-  goToPage,
+  loadMore,
   confirmBatchDelete,
   getMomentMenuItems,
   getMomentLocales,
 } = useMomentsPage();
+
+const listRef = ref<HTMLElement | null>(null);
+const { run: runProseEnhancements } = useProsePreview(listRef);
+watch(items, () => runProseEnhancements(), { flush: "post", immediate: true });
 </script>
 
 <template>
@@ -61,7 +65,8 @@ const {
       </RinButton>
     </RinRow>
 
-    <AdminListState
+    <div ref="listRef" style="display: contents">
+      <AdminListState
       :loading="loading"
       :has-loaded="hasLoaded"
       :empty="items.length === 0"
@@ -90,7 +95,7 @@ const {
             />
             <RinColumn :gap="2" style="min-width: 0; flex: 1 1 0%;">
               <RinRow :gap="2" align="center" wrap class="rin-text" data-size="xs" data-tone="muted">
-                <span>{{ m.authorName }} · {{ m.createdAt.slice(0, 16).replace("T", " ") }}</span>
+                <span>{{ m.authorName }} · {{ formatDateTimeInTz(m.createdAt, siteTimeZone) }}</span>
                 <RinBadge v-for="loc in getMomentLocales(m)" :key="loc" tone="muted">
                   {{ LOCALE_LABELS[loc] }}
                 </RinBadge>
@@ -117,6 +122,7 @@ const {
               size="sm"
               variant="ghost"
               :title="t('common.edit')"
+              :aria-label="t('common.edit')"
               @click="void router.push(`/moments/${m.id}`)"
             >
               <Pencil :size="14" />
@@ -126,14 +132,23 @@ const {
         </RinRow>
       </RinCard>
     </AdminListState>
+    </div>
 
-    <AdminPagination
-      :page="page"
-      :page-size="ADMIN_MOMENTS_PAGE_SIZE"
-      :total="total"
-      :loading="loading"
-      @change="void goToPage($event)"
-    />
+    <RinRow v-if="hasMore" :gap="3" align="center" justify="center" wrap>
+      <span class="rin-text" data-size="xs" data-tone="muted">
+        {{ t("adminMoments.showingCount", { shown: items.length, total }) }}
+      </span>
+      <RinButton
+        type="button"
+        size="sm"
+        variant="secondary"
+        :loading="loadingMore"
+        :disabled="loadingMore || loading"
+        @click="void loadMore()"
+      >
+        {{ t("adminMoments.loadMore") }}
+      </RinButton>
+    </RinRow>
 
     <AdminBatchBar
       :open="batch.hasSelection.value"

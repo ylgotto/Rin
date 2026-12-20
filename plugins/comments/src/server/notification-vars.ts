@@ -1,4 +1,8 @@
 import type { SupportedLocale } from "@openrin/contracts";
+import type {
+  NotificationEventDefinition,
+  NotificationEventTemplate,
+} from "@openrin/plugin-kernel/server";
 
 const EXCERPT_MAX_CHARS = 120;
 
@@ -17,14 +21,20 @@ function buildEntryCommentUrl(
   slug: string,
   entryType: string,
   commentId?: number,
+  entryPath?: string,
 ): string {
   const origin = normalizeOrigin(siteOrigin);
-  if (!slug) return origin;
+  if (!slug && !entryPath) return origin;
   const hash =
     typeof commentId === "number" && Number.isFinite(commentId) && commentId > 0
       ? `#comment-${commentId}`
       : "#comments";
-  const path = entryType === "page" ? `/${slug}${hash}` : `/post/${slug}${hash}`;
+  const basePath = entryPath?.startsWith("/")
+    ? entryPath
+    : entryType === "page"
+      ? `/${slug}`
+      : `/post/${slug}`;
+  const path = `${basePath}${hash}`;
   return origin ? `${origin}${path}` : path;
 }
 
@@ -63,6 +73,7 @@ export function extractCommentVars(
   const entryTitle = String(payload.entryTitle ?? "").trim() || slug;
   const entryType = String(payload.entryType ?? "post").trim() || "post";
   const author = String(comment.authorName ?? "").trim();
+  const avatarUrl = String(comment.authorAvatar ?? "").trim();
   const content = String(comment.content ?? "");
   const status = String(comment.status ?? (options.pending ? "pending" : "approved"));
   const rawParentAuthor = String(payload.parentAuthor ?? "").trim();
@@ -72,12 +83,14 @@ export function extractCommentVars(
   const parentContent = String(payload.parentContent ?? "").trim();
   const statusEntry = COMMENT_STATUS_LABELS[status];
 
+  const rawEntryPath = typeof payload.entryPath === "string" ? payload.entryPath.trim() : "";
   return {
     title: entryTitle,
     entryTitle,
     entrySlug: slug,
     entryType,
     author,
+    avatarUrl,
     content,
     parentAuthor,
     parentContent,
@@ -88,7 +101,49 @@ export function extractCommentVars(
       slug,
       entryType,
       options.anchorCommentId ? commentId : undefined,
+      rawEntryPath || undefined,
     ),
     adminUrl: buildAdminCommentsUrl(ctx.siteOrigin, options.pending),
+  };
+}
+
+export const SAMPLE_COMMENT_AVATAR_URL =
+  "https://www.gravatar.com/avatar/00000000000000000000000000000000?d=identicon";
+
+export const COMMENT_SAMPLE_BASE = {
+  entrySlug: "hello-rin",
+  entryTitle: "Hello Rin",
+  entryType: "post",
+};
+
+type LocalePair = Record<SupportedLocale, readonly [string, string]>;
+export type CommentEventSpec = {
+  id: string;
+  audience: "admin" | "recipient";
+  meta: LocalePair;
+  templates: LocalePair;
+  variables: readonly string[];
+  extractOpts: Parameters<typeof extractCommentVars>[2];
+  sample: Record<string, unknown>;
+};
+
+export function defineCommentEvent(spec: CommentEventSpec): NotificationEventDefinition {
+  const i18n = {} as Record<SupportedLocale, { name: string; description: string }>;
+  const defaultTemplates = {} as Record<SupportedLocale, NotificationEventTemplate>;
+  for (const loc of ["zh-CN", "zh-TW", "en", "ja"] as const) {
+    i18n[loc] = { name: spec.meta[loc][0], description: spec.meta[loc][1] };
+    defaultTemplates[loc] = { subject: spec.templates[loc][0], body: spec.templates[loc][1] };
+  }
+  return {
+    id: spec.id,
+    name: i18n.en.name,
+    description: i18n.en.description,
+    audience: spec.audience,
+    i18n,
+    variables: spec.variables,
+    defaultTemplate: defaultTemplates.en,
+    defaultTemplates,
+    extractVars: (payload, ctx) => extractCommentVars(payload, ctx, spec.extractOpts),
+    samplePayload: spec.sample,
   };
 }

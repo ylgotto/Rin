@@ -26,6 +26,7 @@ import {
   mirrorJobPlanKey,
   PROGRESS_KEY,
   resolveMirrorBatchSize,
+  SUMMARY_KEY,
 } from "../mirror/types.ts";
 import { handleMirrorQueueBatch, registerMirrorKernelService } from "../server/mirror-hooks.ts";
 import type { MirrorSyncHandler } from "../server/types.ts";
@@ -133,9 +134,9 @@ function createRealisticMockEnv(opts?: MockR2Options) {
 }
 
 describe("r2-mirror parallel fan-out chunked sync", () => {
-  test("fans out 60 paths into 3 parallel chunks (24, 24, 12) in one sendBatch, handles out-of-order completion & exact-once inline finalize", async () => {
-    expect(MIRROR_BATCH_SIZE).toBe(24);
-    expect(CONCURRENCY).toBe(24);
+  test("fans out 15 paths into 3 parallel chunks (6, 6, 3) in one sendBatch, handles out-of-order completion & exact-once inline finalize", async () => {
+    expect(MIRROR_BATCH_SIZE).toBe(6);
+    expect(CONCURRENCY).toBe(4);
     const { env, stored, getCalls, deleteCalls, sendCalls, sendBatchCalls } =
       createRealisticMockEnv({ listPageSize: 2 });
 
@@ -147,7 +148,7 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
     stored.set("post/stale-1/index.html", "<html>old1</html>");
     stored.set("post/stale-2/index.html", "<html>old2</html>");
 
-    const paths = Array.from({ length: 60 }, (_, i) => `/post/p-${i + 1}`);
+    const paths = Array.from({ length: 15 }, (_, i) => `/post/p-${i + 1}`);
     const planSpy = spyOn(planMod, "prepareMirrorPlan").mockResolvedValue({
       scope: "full",
       epoch: 7,
@@ -159,15 +160,15 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
     const r2CfgSpy = spyOn(storageMod, "readMirrorR2CacheConfig").mockResolvedValue(
       DEFAULT_R2_CACHE_CONFIG,
     );
-    const renderSpy = spyOn(renderMod, "renderBatchToR2").mockImplementation(
+    const renderSpy = spyOn(renderMod, "renderBatchToR2Detailed").mockImplementation(
       async (bucket, _env, _origin, batchPaths) => {
-        const written: string[] = [];
+        const writtenKeys: string[] = [];
         for (const p of batchPaths) {
           const key = publicPathToR2Key(p);
           await bucket.put(key, `<html>${p}</html>`);
-          written.push(key);
+          writtenKeys.push(key);
         }
-        return written;
+        return { writtenKeys, unchangedKeys: [], failedKeys: [], hashes: {} };
       },
     );
     const finalizeSpy = spyOn(finalizeMod, "processMirrorFinalize");
@@ -180,7 +181,7 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
       { trackProgress: true, startedAt: "2026-01-02T00:00:00.000Z" },
     );
 
-    expect(dispatchRes).toEqual({ queued: true, written: 0, total: 60 });
+    expect(dispatchRes).toEqual({ queued: true, written: 0, total: 15 });
     expect(r2CfgSpy).toHaveBeenCalledTimes(1);
     expect(sendBatchCalls).toHaveLength(1);
     expect(sendBatchCalls[0]).toHaveLength(3);
@@ -195,7 +196,7 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
       "mirror:render-batch",
     ]);
     expect(chunkMsgs.map((m) => m.data.chunkIndex)).toEqual([0, 1, 2]);
-    expect(chunkMsgs.map((m) => m.data.paths?.length)).toEqual([24, 24, 12]);
+    expect(chunkMsgs.map((m) => m.data.paths?.length)).toEqual([6, 6, 3]);
     const jobId = chunkMsgs[0]!.data.jobId;
     const planKey = mirrorJobPlanKey(jobId);
     expect(stored.has(planKey)).toBe(true);
@@ -234,17 +235,27 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
     expect(stored.has("post/stale-1/index.html")).toBe(false);
     expect(stored.has("post/stale-2/index.html")).toBe(false);
 
-    // Manifest has all 60 rendered keys with zero losses
+    // Manifest has all 15 rendered keys with zero losses
     const manifest = JSON.parse(stored.get(MANIFEST_KEY)!) as {
       epoch: number;
       keys: string[];
       entryKeys: Record<string, string[]>;
     };
     expect(manifest.epoch).toBe(7);
-    expect(manifest.keys).toHaveLength(60);
+    expect(manifest.keys).toHaveLength(15);
     for (const p of paths) {
       expect(manifest.keys).toContain(publicPathToR2Key(p));
     }
+
+    // Compact summary matches manifest metadata
+    const summary = JSON.parse(stored.get(SUMMARY_KEY)!) as {
+      epoch: number;
+      pageCount: number;
+      updatedAt: string;
+    };
+    expect(summary.epoch).toBe(7);
+    expect(summary.pageCount).toBe(15);
+    expect(typeof summary.updatedAt).toBe("string");
 
     // Dirty marker cleared
     expect(stored.has(MIRROR_DIRTY_KEY)).toBe(false);
@@ -258,9 +269,9 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
       deleted: number;
     };
     expect(progress.status).toBe("completed");
-    expect(progress.total).toBe(60);
-    expect(progress.completed).toBe(60);
-    expect(progress.written).toBe(60);
+    expect(progress.total).toBe(15);
+    expect(progress.completed).toBe(15);
+    expect(progress.written).toBe(15);
     expect(progress.deleted).toBe(2);
 
     // All temporary job artifacts (plan, lock, chunk receipts) cleaned up
@@ -282,7 +293,7 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
   test("preserves legacy sequential { offset } payload compatibility", async () => {
     const { env, stored, sendCalls } = createRealisticMockEnv();
     const jobId = "legacy-job-1";
-    const paths = Array.from({ length: 30 }, (_, i) => `/post/legacy-${i + 1}`);
+    const paths = Array.from({ length: 9 }, (_, i) => `/post/legacy-${i + 1}`);
     const plan: MirrorJobPlan = {
       jobId,
       scope: "full",
@@ -296,20 +307,20 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
     };
     stored.set(mirrorJobPlanKey(jobId), JSON.stringify(plan));
 
-    const renderSpy = spyOn(renderMod, "renderBatchToR2").mockImplementation(
+    const renderSpy = spyOn(renderMod, "renderBatchToR2Detailed").mockImplementation(
       async (bucket, _env, _origin, batchPaths) => {
-        const written: string[] = [];
+        const writtenKeys: string[] = [];
         for (const p of batchPaths) {
           const key = publicPathToR2Key(p);
           await bucket.put(key, `<html>${p}</html>`);
-          written.push(key);
+          writtenKeys.push(key);
         }
-        return written;
+        return { writtenKeys, unchangedKeys: [], failedKeys: [], hashes: {} };
       },
     );
     spies.push(renderSpy);
 
-    // First legacy batch: offset 0 -> renders 24, enqueues offset 24
+    // First legacy batch: offset 0 -> renders 6, enqueues offset 6
     await processMirrorRenderBatch(env, {
       jobId,
       origin: "https://blog.example.com",
@@ -319,14 +330,14 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
     expect(sendCalls).toHaveLength(1);
     expect(sendCalls[0]).toMatchObject({
       type: "mirror:render-batch",
-      data: { jobId, offset: 24 },
+      data: { jobId, offset: 6 },
     });
 
-    // Second legacy batch: offset 24 -> renders remaining 6, enqueues mirror:finalize
+    // Second legacy batch: offset 6 -> renders remaining 3, enqueues mirror:finalize
     await processMirrorRenderBatch(env, {
       jobId,
       origin: "https://blog.example.com",
-      offset: 24,
+      offset: 6,
       trackProgress: true,
     });
     expect(sendCalls).toHaveLength(2);
@@ -341,7 +352,7 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
       trackProgress: true,
     });
     const manifest = JSON.parse(stored.get(MANIFEST_KEY)!) as { keys: string[] };
-    expect(manifest.keys).toHaveLength(30);
+    expect(manifest.keys).toHaveLength(9);
   });
 
   test("deleteR2KeysBulk falls back cleanly when bucket rejects array delete", async () => {
@@ -373,10 +384,12 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
     };
     stored.set(planKey, JSON.stringify(plan));
 
-    const renderSpy = spyOn(renderMod, "renderBatchToR2").mockResolvedValue([
-      "post/a/index.html",
-      "post/b/index.html",
-    ]);
+    const renderSpy = spyOn(renderMod, "renderBatchToR2Detailed").mockResolvedValue({
+      writtenKeys: ["post/a/index.html", "post/b/index.html"],
+      unchangedKeys: [],
+      failedKeys: [],
+      hashes: {},
+    });
     spies.push(renderSpy);
 
     let acked = false;
@@ -426,12 +439,56 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
     expect(manifest.keys).toEqual(["post/a/index.html", "post/b/index.html"]);
   });
 
-  test("resolveMirrorBatchSize defaults to 24 and clamps RIN_MIRROR_BATCH_SIZE to 8..64", () => {
-    expect(resolveMirrorBatchSize()).toBe(24);
+  test("does not eagerly render first batch for non-full non-trackProgress chunked syncs", async () => {
+    const { env, stored, sendCalls, sendBatchCalls } = createRealisticMockEnv();
+    const paths = Array.from({ length: 8 }, (_, i) => `/post/entry-${i + 1}`);
+    const planSpy = spyOn(planMod, "prepareMirrorPlan").mockResolvedValue({
+      scope: "entry",
+      epoch: 10,
+      pathsToWrite: paths,
+      keysToDelete: [],
+      baseKeys: [],
+      entryKeys: {},
+    });
+    const r2CfgSpy = spyOn(storageMod, "readMirrorR2CacheConfig").mockResolvedValue(
+      DEFAULT_R2_CACHE_CONFIG,
+    );
+    const renderSpy = spyOn(renderMod, "renderBatchToR2").mockResolvedValue([]);
+    const purgeSpy = spyOn(storageMod, "purgeCloudflareZoneUrls").mockResolvedValue(0);
+    spies.push(planSpy, r2CfgSpy, renderSpy, purgeSpy);
+
+    const res = await dispatchMirrorSyncChunked(
+      env,
+      "https://blog.example.com",
+      { scope: "entry", entryId: 1 },
+      { trackProgress: false },
+    );
+
+    expect(res).toEqual({ queued: true, written: 0, total: 8 });
+    expect(renderSpy).toHaveBeenCalledTimes(0);
+    expect(purgeSpy).toHaveBeenCalledTimes(0);
+    expect(sendCalls).toHaveLength(0);
+    expect(sendBatchCalls).toHaveLength(1);
+    const chunkMsgs = sendBatchCalls[0]!.map(
+      (m) => m.body as { type: string; data: MirrorRenderBatchPayload },
+    );
+    expect(chunkMsgs.map((m) => m.data.paths?.length)).toEqual([6, 2]);
+    expect(chunkMsgs.map((m) => m.data.initialOffset)).toEqual([0, 0]);
+    const savedPlan = JSON.parse(
+      stored.get(mirrorJobPlanKey(chunkMsgs[0]!.data.jobId))!,
+    ) as MirrorJobPlan;
+    expect(savedPlan.writtenKeys).toEqual([]);
+    expect(savedPlan.initialWrittenCount).toBe(0);
+  });
+
+  test("resolveMirrorBatchSize defaults to 6 and clamps RIN_MIRROR_BATCH_SIZE to 2..32", () => {
+    expect(resolveMirrorBatchSize()).toBe(6);
+    expect(resolveMirrorBatchSize({ RIN_MIRROR_BATCH_SIZE: "" } as unknown as RinEnv)).toBe(6);
     expect(resolveMirrorBatchSize({ RIN_MIRROR_BATCH_SIZE: "16" } as unknown as RinEnv)).toBe(16);
-    expect(resolveMirrorBatchSize({ RIN_MIRROR_BATCH_SIZE: "2" } as unknown as RinEnv)).toBe(8);
-    expect(resolveMirrorBatchSize({ RIN_MIRROR_BATCH_SIZE: "200" } as unknown as RinEnv)).toBe(64);
-    expect(resolveMirrorBatchSize({ RIN_MIRROR_BATCH_SIZE: "abc" } as unknown as RinEnv)).toBe(24);
+    expect(resolveMirrorBatchSize({ RIN_MIRROR_BATCH_SIZE: "1" } as unknown as RinEnv)).toBe(2);
+    expect(resolveMirrorBatchSize({ RIN_MIRROR_BATCH_SIZE: "0" } as unknown as RinEnv)).toBe(2);
+    expect(resolveMirrorBatchSize({ RIN_MIRROR_BATCH_SIZE: "200" } as unknown as RinEnv)).toBe(32);
+    expect(resolveMirrorBatchSize({ RIN_MIRROR_BATCH_SIZE: "abc" } as unknown as RinEnv)).toBe(6);
   });
 
   test("renderBatchToR2 shares a single preloadedSite across SSR and meta requests in the batch", async () => {
@@ -500,10 +557,12 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
       const r2CfgSpy = spyOn(storageMod, "readMirrorR2CacheConfig").mockResolvedValue(
         DEFAULT_R2_CACHE_CONFIG,
       );
-      const renderSpy = spyOn(renderMod, "renderBatchToR2").mockResolvedValue([
-        "index.html",
-        "post/a/index.html",
-      ]);
+      const renderSpy = spyOn(renderMod, "renderBatchToR2Detailed").mockResolvedValue({
+        writtenKeys: ["index.html", "post/a/index.html"],
+        unchangedKeys: [],
+        failedKeys: [],
+        hashes: {},
+      });
       spies.push(planSpy, r2CfgSpy, renderSpy);
 
       const res = await mirrorSync("https://blog.example.com", env, { background: true });
@@ -548,7 +607,7 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
       expect((res.job as { total: number }).total).toBe(30);
       expect(sendCalls).toHaveLength(0);
       expect(sendBatchCalls).toHaveLength(1);
-      expect(sendBatchCalls[0]).toHaveLength(2);
+      expect(sendBatchCalls[0]).toHaveLength(5);
     }
   });
 
@@ -582,7 +641,12 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
         prepare: () => ({
           bind: () => ({}),
         }),
-        batch: async () => [{ results: [{ cnt: 25 }] }, { results: entryRows }, { results: [] }],
+        batch: async () => [
+          { results: [{ cnt: 25 }] },
+          { results: [] },
+          { results: entryRows },
+          { results: [] },
+        ],
       } as unknown as D1Database;
     };
 
@@ -602,5 +666,135 @@ describe("r2-mirror parallel fan-out chunked sync", () => {
       "post/old-post/index.html",
       "en/post/old-post/index.html",
     ]);
+  });
+
+  test("retries transient sendBatch failures and falls back to send() when sendBatch keeps failing", async () => {
+    const paths = Array.from({ length: 30 }, (_, i) => `/post/retry-${i + 1}`);
+    const mockPlan = {
+      scope: "full" as const,
+      epoch: 8,
+      pathsToWrite: paths,
+      keysToDelete: [],
+      baseKeys: [],
+      entryKeys: {},
+    };
+
+    // 1. Transient failure succeeds on retry
+    {
+      const { env, stored } = createRealisticMockEnv();
+      let batchAttempts = 0;
+      env.TASK_QUEUE = {
+        send: async () => {},
+        sendBatch: async () => {
+          batchAttempts += 1;
+          if (batchAttempts === 1) throw new Error("transient queue timeout");
+        },
+      } as unknown as Queue<unknown>;
+      const planSpy = spyOn(planMod, "prepareMirrorPlan").mockResolvedValue(mockPlan);
+      const r2CfgSpy = spyOn(storageMod, "readMirrorR2CacheConfig").mockResolvedValue(
+        DEFAULT_R2_CACHE_CONFIG,
+      );
+      spies.push(planSpy, r2CfgSpy);
+
+      const res = await dispatchMirrorSyncChunked(
+        env,
+        "https://blog.example.com",
+        { scope: "full" },
+        { trackProgress: true, retryDelayMs: 0 },
+      );
+      expect(res.queued).toBe(true);
+      expect(batchAttempts).toBe(2);
+      const progress = JSON.parse(stored.get(PROGRESS_KEY)!) as { status: string };
+      expect(progress.status).toBe("running");
+      planSpy.mockRestore();
+      r2CfgSpy.mockRestore();
+    }
+
+    // 2. Persistent sendBatch failure falls back to individual send() calls
+    {
+      const { env, sendCalls } = createRealisticMockEnv();
+      let batchAttempts = 0;
+      env.TASK_QUEUE = {
+        send: async (msg: unknown) => {
+          sendCalls.push(msg);
+        },
+        sendBatch: async () => {
+          batchAttempts += 1;
+          throw new Error("sendBatch unavailable");
+        },
+      } as unknown as Queue<unknown>;
+      const planSpy = spyOn(planMod, "prepareMirrorPlan").mockResolvedValue(mockPlan);
+      const r2CfgSpy = spyOn(storageMod, "readMirrorR2CacheConfig").mockResolvedValue(
+        DEFAULT_R2_CACHE_CONFIG,
+      );
+      spies.push(planSpy, r2CfgSpy);
+
+      const res = await dispatchMirrorSyncChunked(
+        env,
+        "https://blog.example.com",
+        { scope: "full" },
+        { trackProgress: true, retryDelayMs: 0 },
+      );
+      expect(res.queued).toBe(true);
+      expect(batchAttempts).toBe(2);
+      expect(sendCalls).toHaveLength(5);
+      planSpy.mockRestore();
+      r2CfgSpy.mockRestore();
+    }
+  });
+
+  test("marks progress failed, cleans orphan job plan, and throws AppError(502) when all queue enqueues fail", async () => {
+    const { env, stored } = createRealisticMockEnv();
+    const paths = Array.from({ length: 30 }, (_, i) => `/post/fail-${i + 1}`);
+    env.TASK_QUEUE = {
+      send: async () => {
+        throw new Error("Queue Storage Limit Exceeded");
+      },
+      sendBatch: async () => {
+        throw new Error("Queue Storage Limit Exceeded");
+      },
+    } as unknown as Queue<unknown>;
+    const planSpy = spyOn(planMod, "prepareMirrorPlan").mockResolvedValue({
+      scope: "full",
+      epoch: 9,
+      pathsToWrite: paths,
+      keysToDelete: [],
+      baseKeys: [],
+      entryKeys: {},
+    });
+    const r2CfgSpy = spyOn(storageMod, "readMirrorR2CacheConfig").mockResolvedValue(
+      DEFAULT_R2_CACHE_CONFIG,
+    );
+    spies.push(planSpy, r2CfgSpy);
+
+    let thrown: unknown;
+    try {
+      await dispatchMirrorSyncChunked(
+        env,
+        "https://blog.example.com",
+        { scope: "full" },
+        { trackProgress: true, startedAt: "2026-01-02T00:00:00.000Z", retryDelayMs: 0 },
+      );
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as { status?: number }).status).toBe(502);
+    expect((thrown as Error).message).toContain("Queue Storage Limit Exceeded");
+
+    const progress = JSON.parse(stored.get(PROGRESS_KEY)!) as {
+      status: string;
+      finishedAt: string | null;
+      error?: string;
+    };
+    expect(progress.status).toBe("failed");
+    expect(progress.finishedAt).toBeTruthy();
+    expect(progress.error).toContain("Queue Storage Limit Exceeded");
+
+    const orphanPlans = [...stored.keys()].filter(
+      (k) => k.startsWith("_rin_mirror_job_") && k.endsWith(".json"),
+    );
+    expect(orphanPlans).toHaveLength(0);
   });
 });

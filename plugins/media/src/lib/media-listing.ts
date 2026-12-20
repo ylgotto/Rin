@@ -4,16 +4,198 @@ import type {
   MediaReferenceDTO,
   MediaReferenceKind,
   MediaVariantDTO,
-  MediaVariantPreset,
 } from "@openrin/contracts";
-import { batchStatements } from "@openrin/db";
+import { batchStatements, chunkArray, type TableRow } from "@openrin/db";
 import type { RinEnv } from "@openrin/server";
 import { resolveTaskQueue } from "@openrin/server/bindings";
 import type { StoredStorageConfig } from "@openrin/server/settings-store";
 import { encodeStorageKey } from "@openrin/server/storage";
 import { enqueueTask } from "@openrin/server/task-queue";
-import { scanLegacyMediaReferences } from "./media-listing-legacy.ts";
-import type { RawMediaRow, RawMediaVariantRow, RawSettingRow } from "./media-matcher.ts";
+import { safeJsonParse } from "@openrin/server/utils";
+import { toMediaVariantDto } from "./media-compress-job.ts";
+import { isMissingBlurhashColumnError, toMediaDto } from "./media-constants.ts";
+import {
+  buildLiveRefStatements,
+  extractLiveRefsFromBatchResults,
+  INDEXED_ONLY_REF_KINDS,
+} from "./media-live-refs.ts";
+
+interface RawMediaRow {
+  id: number;
+  key: string;
+  url: string;
+  mime_type: string;
+  size_bytes: number;
+  width?: number | null;
+  height?: number | null;
+  blurhash?: string | null;
+  storage_backend: "r2" | "s3";
+  uploader_id: number | null;
+  created_at: string;
+}
+interface RawSettingRow {
+  key: string;
+  value_json: string;
+}
+
+const BRANDING_REF_KINDS = new Set<MediaReferenceKind>([
+  "site_avatar",
+  "site_favicon",
+  "site_footer",
+  "user_avatar",
+]);
+
+function deriveAssetCategories(references: readonly MediaReferenceDTO[]): MediaCategory[] {
+  const categories: MediaCategory[] = [];
+  if (references.some((ref) => ref.kind === "entry" || ref.kind === "moment")) {
+    categories.push("entry");
+  }
+  if (references.some((ref) => BRANDING_REF_KINDS.has(ref.kind))) {
+    categories.push("branding");
+  }
+  if (references.some((ref) => ref.kind === "friend" || ref.kind === "friends_notice")) {
+    categories.push("friend");
+  }
+  return categories;
+}
+
+function collectAssetLookupKeys(mediaRows: readonly RawMediaRow[]) {
+  const keyToAssetIdxs = new Map<string, number[]>();
+  const allLookupKeys: string[] = [];
+  for (let assetIdx = 0; assetIdx < mediaRows.length; assetIdx++) {
+    const row = mediaRows[assetIdx]!;
+    for (const candidate of [row.key, row.url, `/blob/${encodeStorageKey(row.key)}`]) {
+      if (!candidate) continue;
+      const list = keyToAssetIdxs.get(candidate);
+      if (list) {
+        if (!list.includes(assetIdx)) list.push(assetIdx);
+      } else {
+        keyToAssetIdxs.set(candidate, [assetIdx]);
+        allLookupKeys.push(candidate);
+      }
+    }
+  }
+  return { keyToAssetIdxs, allLookupKeys };
+}
+
+function buildVariantStatements(rawDb: D1Database, mediaRows: readonly RawMediaRow[]) {
+  return chunkArray(
+    mediaRows.map((r) => r.id),
+    80,
+  ).map((chunk) =>
+    rawDb
+      .prepare(
+        `SELECT id, asset_id, preset, width, height, key, url, mime_type, size_bytes, created_at FROM media_variants WHERE asset_id IN (${chunk.map(() => "?").join(", ")})`,
+      )
+      .bind(...chunk),
+  );
+}
+
+function collectVariantsFromResults(
+  variantResults: readonly D1Result<unknown>[],
+  variantsByAsset: Map<number, MediaVariantDTO[]>,
+): void {
+  for (const res of variantResults) {
+    for (const v of (res.results ?? []) as TableRow<"media_variants">[]) {
+      const list = variantsByAsset.get(v.asset_id) ?? [];
+      list.push(toMediaVariantDto(v));
+      variantsByAsset.set(v.asset_id, list);
+    }
+  }
+  for (const list of variantsByAsset.values()) {
+    if (list.length > 1) list.sort((a, b) => a.width - b.width);
+  }
+}
+
+async function queryPageMediaReferencesAndVariants(
+  rawDb: D1Database,
+  mediaRows: readonly RawMediaRow[],
+  refsByAsset: MediaReferenceDTO[][],
+  variantsByAsset: Map<number, MediaVariantDTO[]> | null,
+): Promise<void> {
+  const { keyToAssetIdxs, allLookupKeys } = collectAssetLookupKeys(mediaRows);
+  const variantStmts = variantsByAsset ? buildVariantStatements(rawDb, mediaRows) : [];
+  if (allLookupKeys.length === 0 && variantStmts.length === 0) return;
+
+  const indexedKindsSql = INDEXED_ONLY_REF_KINDS.map((k) => `'${k}'`).join(", ");
+  const refStmts = chunkArray(allLookupKeys, 80).map((chunk) =>
+    rawDb
+      .prepare(
+        `SELECT media_key, ref_kind, ref_id, ref_label FROM media_references WHERE media_key IN (${chunk.map(() => "?").join(", ")}) AND ref_kind IN (${indexedKindsSql})`,
+      )
+      .bind(...chunk),
+  );
+  const { usersStmt, settingsStmt, friendsStmt } = buildLiveRefStatements(rawDb);
+  let includeVariants = variantStmts.length > 0;
+  let includeFriends = allLookupKeys.length > 0;
+  let results: D1Result<unknown>[] = [];
+  let friendsRes: D1Result<unknown> | undefined;
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const activeVariantStmts = includeVariants ? variantStmts : [];
+    const activeRefStmts = allLookupKeys.length > 0 ? refStmts : [];
+    const activeLiveStmts =
+      allLookupKeys.length > 0
+        ? includeFriends
+          ? [usersStmt, settingsStmt, friendsStmt]
+          : [usersStmt, settingsStmt]
+        : [];
+    const allStmts = [...activeVariantStmts, ...activeRefStmts, ...activeLiveStmts];
+    if (allStmts.length === 0) return;
+    try {
+      results = await batchStatements(rawDb, allStmts, 50);
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (includeVariants && msg.includes("no such table: media_variants")) {
+        includeVariants = false;
+      } else if (includeFriends && msg.includes("no such table: friends")) {
+        includeFriends = false;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  let cursor = 0;
+  if (includeVariants && variantsByAsset) {
+    collectVariantsFromResults(results.slice(0, variantStmts.length), variantsByAsset);
+    cursor = variantStmts.length;
+  }
+  if (allLookupKeys.length === 0) return;
+
+  const refEnd = cursor + refStmts.length;
+  const refResults = results.slice(cursor, refEnd);
+  const usersRes = results[refEnd];
+  const settingsRes = results[refEnd + 1];
+  friendsRes = includeFriends ? results[refEnd + 2] : undefined;
+
+  const seenPerAsset = mediaRows.map(() => new Set<string>());
+  const pushRef = (key: string, kind: MediaReferenceKind, id: number, label: string) => {
+    const assetIdxs = keyToAssetIdxs.get(key);
+    if (!assetIdxs) return;
+    const dedupeKey = `${kind}:${id}:${label}`;
+    for (const idx of assetIdxs) {
+      if (seenPerAsset[idx]!.has(dedupeKey)) continue;
+      seenPerAsset[idx]!.add(dedupeKey);
+      refsByAsset[idx]!.push({ kind, ...(id > 0 ? { id } : {}), label });
+    }
+  };
+
+  for (const res of refResults) {
+    for (const r of (res.results ?? []) as Array<{
+      media_key: string;
+      ref_kind: MediaReferenceKind;
+      ref_id: number;
+      ref_label: string;
+    }>) {
+      pushRef(r.media_key, r.ref_kind, r.ref_id, r.ref_label);
+    }
+  }
+  for (const live of extractLiveRefsFromBatchResults(usersRes, settingsRes, friendsRes)) {
+    pushRef(live.mediaKey, live.kind, live.id, live.label);
+  }
+}
 
 export async function listMediaWithReferenceCounts(
   rawDb: D1Database,
@@ -34,10 +216,13 @@ export async function listMediaWithReferenceCountsAndS3(
 ): Promise<{ items: MediaAssetDTO[]; total: number; s3Cfg: StoredStorageConfig | null }> {
   const limit = options.limit ?? 200;
   const offset = Math.max(0, options.offset ?? 0);
-  const buildMediaStmt = (includeDimensions: boolean) => {
-    const cols = includeDimensions
-      ? "id, key, url, mime_type, size_bytes, width, height, storage_backend, uploader_id, created_at"
-      : "id, key, url, mime_type, size_bytes, storage_backend, uploader_id, created_at";
+  const buildMediaStmt = (includeDimensions: boolean, includeBlurhash: boolean) => {
+    const extraCols = includeDimensions
+      ? includeBlurhash
+        ? "width, height, blurhash, "
+        : "width, height, "
+      : "";
+    const cols = `id, key, url, mime_type, size_bytes, ${extraCols}storage_backend, uploader_id, created_at`;
     return options.uploaderId !== undefined
       ? rawDb
           .prepare(
@@ -62,206 +247,80 @@ export async function listMediaWithReferenceCountsAndS3(
   let total = 0;
   let initialSettings: RawSettingRow[] = [];
   let hasDimensionsCol = true;
+  let hasBlurhashCol = true;
 
-  try {
-    const [mediaRes, countRes, settingsRes] = await rawDb.batch([
-      buildMediaStmt(true),
-      countMediaStmt,
-      settingsStmt,
-    ]);
-    mediaRows = (mediaRes?.results ?? []) as RawMediaRow[];
-    total = Number(
-      (countRes?.results?.[0] as { total?: number } | undefined)?.total ?? mediaRows.length,
-    );
-    initialSettings = (settingsRes?.results ?? []) as RawSettingRow[];
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!msg.includes("no such column: width")) {
-      throw err;
-    }
-    hasDimensionsCol = false;
-    const [mediaRes, countRes, settingsRes] = await rawDb.batch([
-      buildMediaStmt(false),
-      countMediaStmt,
-      settingsStmt,
-    ]);
-    mediaRows = (mediaRes?.results ?? []) as RawMediaRow[];
-    total = Number(
-      (countRes?.results?.[0] as { total?: number } | undefined)?.total ?? mediaRows.length,
-    );
-    initialSettings = (settingsRes?.results ?? []) as RawSettingRow[];
-  }
-
-  let s3Cfg: StoredStorageConfig | null = null;
-  const s3SettingRow = initialSettings.find((row) => row.key === "storage.s3");
-  if (s3SettingRow?.value_json) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      s3Cfg = JSON.parse(s3SettingRow.value_json) as StoredStorageConfig | null;
-    } catch {
-      s3Cfg = null;
+      const [mediaRes, countRes, settingsRes] = await rawDb.batch([
+        buildMediaStmt(hasDimensionsCol, hasBlurhashCol),
+        countMediaStmt,
+        settingsStmt,
+      ]);
+      mediaRows = (mediaRes?.results ?? []) as RawMediaRow[];
+      total = Number(
+        (countRes?.results?.[0] as { total?: number } | undefined)?.total ?? mediaRows.length,
+      );
+      initialSettings = (settingsRes?.results ?? []) as RawSettingRow[];
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (hasBlurhashCol && isMissingBlurhashColumnError(err)) {
+        hasBlurhashCol = false;
+      } else if (hasDimensionsCol && msg.includes("no such column: width")) {
+        hasDimensionsCol = false;
+        hasBlurhashCol = false;
+      } else {
+        throw err;
+      }
     }
   }
+
+  const s3SettingRow = initialSettings.find((row) => row.key === "storage.s3");
+  const s3Cfg = s3SettingRow?.value_json
+    ? safeJsonParse<StoredStorageConfig | null>(s3SettingRow.value_json, null)
+    : null;
 
   if (mediaRows.length === 0) {
     return { items: [], total, s3Cfg };
   }
 
   const variantsByAsset = new Map<number, MediaVariantDTO[]>();
-  if (hasDimensionsCol) {
-    const assetIds = mediaRows.map((r) => r.id);
-    const CHUNK = 80;
-    const variantStmts: D1PreparedStatement[] = [];
-    for (let i = 0; i < assetIds.length; i += CHUNK) {
-      const chunk = assetIds.slice(i, i + CHUNK);
-      const placeholders = chunk.map(() => "?").join(", ");
-      variantStmts.push(
-        rawDb
-          .prepare(
-            `SELECT id, asset_id, preset, width, height, key, url, mime_type, size_bytes, created_at FROM media_variants WHERE asset_id IN (${placeholders}) ORDER BY width ASC`,
-          )
-          .bind(...chunk),
-      );
-    }
-    try {
-      const variantResults = await batchStatements(rawDb, variantStmts, 50);
-      for (const res of variantResults) {
-        for (const v of (res.results ?? []) as RawMediaVariantRow[]) {
-          const list = variantsByAsset.get(v.asset_id) ?? [];
-          list.push({
-            id: v.id,
-            assetId: v.asset_id,
-            preset: v.preset as MediaVariantPreset,
-            width: v.width,
-            height: v.height,
-            key: v.key,
-            url: v.url,
-            mimeType: v.mime_type,
-            sizeBytes: v.size_bytes,
-            createdAt: v.created_at,
-          });
-          variantsByAsset.set(v.asset_id, list);
-        }
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes("no such table: media_variants")) {
-        throw err;
-      }
-    }
-  }
-
   const refsIndexedRow = initialSettings.find((row) => row.key === "media.refs_indexed");
   const isRefsIndexed = refsIndexedRow?.value_json === "true" || refsIndexedRow?.value_json === "1";
 
   const refsByAsset: MediaReferenceDTO[][] = mediaRows.map(() => []);
-  const buildAssetOutput = () => {
-    const items = mediaRows.map((row, assetIdx) => {
+  const buildAssetOutput = () => ({
+    items: mediaRows.map((row, assetIdx) => {
       const references = refsByAsset[assetIdx]!;
-      const categories: MediaCategory[] = [];
-      if (references.some((ref) => ref.kind === "entry" || ref.kind === "moment")) {
-        categories.push("entry");
-      }
-      if (
-        references.some(
-          (ref) =>
-            ref.kind === "site_avatar" ||
-            ref.kind === "site_favicon" ||
-            ref.kind === "site_footer" ||
-            ref.kind === "user_avatar",
-        )
-      ) {
-        categories.push("branding");
-      }
-
       return {
-        id: row.id,
-        key: row.key,
-        url: row.url,
-        mimeType: row.mime_type,
-        sizeBytes: row.size_bytes,
-        width: row.width ?? null,
-        height: row.height ?? null,
-        storageBackend: row.storage_backend,
-        uploaderId: row.uploader_id,
-        createdAt: row.created_at,
+        ...toMediaDto(row),
         referenceCount: references.length,
         references,
-        categories,
+        categories: deriveAssetCategories(references),
         variants: variantsByAsset.get(row.id) ?? [],
       };
-    });
-    return { items, total, s3Cfg };
-  };
-
-  const queryMediaReferencesForPage = async () => {
-    const keyToAssetIdxs = new Map<string, number[]>();
-    const allLookupKeys: string[] = [];
-    for (let assetIdx = 0; assetIdx < mediaRows.length; assetIdx++) {
-      const row = mediaRows[assetIdx]!;
-      for (const candidate of [row.key, row.url, `/blob/${encodeStorageKey(row.key)}`]) {
-        if (!candidate) continue;
-        const list = keyToAssetIdxs.get(candidate);
-        if (list) {
-          if (!list.includes(assetIdx)) list.push(assetIdx);
-        } else {
-          keyToAssetIdxs.set(candidate, [assetIdx]);
-          allLookupKeys.push(candidate);
-        }
-      }
-    }
-    if (allLookupKeys.length === 0) return;
-
-    const CHUNK = 80;
-    const stmts: D1PreparedStatement[] = [];
-    for (let i = 0; i < allLookupKeys.length; i += CHUNK) {
-      const chunk = allLookupKeys.slice(i, i + CHUNK);
-      const placeholders = chunk.map(() => "?").join(", ");
-      stmts.push(
-        rawDb
-          .prepare(
-            `SELECT media_key, ref_kind, ref_id, ref_label FROM media_references WHERE media_key IN (${placeholders})`,
-          )
-          .bind(...chunk),
-      );
-    }
-    const results = await batchStatements(rawDb, stmts, 50);
-    const seenPerAsset = mediaRows.map(() => new Set<string>());
-    for (const res of results) {
-      for (const r of (res.results ?? []) as Array<{
-        media_key: string;
-        ref_kind: MediaReferenceKind;
-        ref_id: number;
-        ref_label: string;
-      }>) {
-        const assetIdxs = keyToAssetIdxs.get(r.media_key);
-        if (!assetIdxs) continue;
-        const dedupeKey = `${r.ref_kind}:${r.ref_id}:${r.ref_label}`;
-        for (const assetIdx of assetIdxs) {
-          if (seenPerAsset[assetIdx]!.has(dedupeKey)) continue;
-          seenPerAsset[assetIdx]!.add(dedupeKey);
-          refsByAsset[assetIdx]!.push({
-            kind: r.ref_kind,
-            ...(r.ref_id > 0 ? { id: r.ref_id } : {}),
-            label: r.ref_label,
-          });
-        }
-      }
-    }
-  };
+    }),
+    total,
+    s3Cfg,
+  });
 
   if (isRefsIndexed) {
-    await queryMediaReferencesForPage();
+    await queryPageMediaReferencesAndVariants(
+      rawDb,
+      mediaRows,
+      refsByAsset,
+      hasDimensionsCol ? variantsByAsset : null,
+    );
     return buildAssetOutput();
   }
 
   let hasRefTable = false;
   let trCount = 0;
   try {
-    const [refCheck, trCountRes] = await rawDb.batch([
+    const [, trCountRes] = await rawDb.batch([
       rawDb.prepare("SELECT 1 FROM media_references LIMIT 1"),
       rawDb.prepare("SELECT COUNT(*) AS cnt FROM entry_translations"),
     ]);
-    void refCheck;
     hasRefTable = true;
     trCount = Number((trCountRes?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0);
   } catch {
@@ -272,8 +331,7 @@ export async function listMediaWithReferenceCountsAndS3(
     if (options.env && resolveTaskQueue(options.env)) {
       const backfillRow = initialSettings.find((row) => row.key === "media.refs_backfilling");
       const startedMs = backfillRow?.value_json ? Date.parse(backfillRow.value_json) : Number.NaN;
-      const isFreshBackfill = Number.isFinite(startedMs) && Date.now() - startedMs < 5 * 60 * 1000;
-      if (!isFreshBackfill) {
+      if (!(Number.isFinite(startedMs) && Date.now() - startedMs < 5 * 60 * 1000)) {
         const nowIso = new Date().toISOString();
         await rawDb
           .prepare(
@@ -288,10 +346,29 @@ export async function listMediaWithReferenceCountsAndS3(
         });
       }
     }
-    await queryMediaReferencesForPage();
+    await queryPageMediaReferencesAndVariants(
+      rawDb,
+      mediaRows,
+      refsByAsset,
+      hasDimensionsCol ? variantsByAsset : null,
+    );
     return buildAssetOutput();
   }
 
+  if (hasDimensionsCol) {
+    const variantStmts = buildVariantStatements(rawDb, mediaRows);
+    try {
+      const variantResults = await batchStatements(rawDb, variantStmts, 50);
+      collectVariantsFromResults(variantResults, variantsByAsset);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes("no such table: media_variants")) {
+        throw err;
+      }
+    }
+  }
+
+  const { scanLegacyMediaReferences } = await import("./media-listing-legacy.ts");
   await scanLegacyMediaReferences(rawDb, mediaRows, refsByAsset, hasRefTable);
   return buildAssetOutput();
 }

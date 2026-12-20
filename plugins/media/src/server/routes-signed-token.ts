@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import type { MediaVariantPreset } from "@openrin/contracts";
 import type { Router } from "@openrin/contracts/router";
 import { readSetting, SETTING_KEYS } from "@openrin/core";
-import { sanitizeRenderedHtml } from "@openrin/markdown/edge";
+import { sanitizeSvg } from "@openrin/markdown/edge";
 import type { ServerEnv } from "@openrin/server";
 import { resolveR2Bucket } from "@openrin/server/bindings";
 import { getOrCreateSigningSecret } from "@openrin/server/crypto";
@@ -29,6 +29,7 @@ export interface CompleteUploadPayload {
   backend: "r2" | "s3";
   width?: number;
   height?: number;
+  blurhash?: string;
   variants: Array<{
     preset: MediaVariantPreset;
     key: string;
@@ -40,21 +41,24 @@ export interface CompleteUploadPayload {
   exp: number;
 }
 
-export async function signMediaToken<T extends object>(
-  payload: T,
-  secret: string,
-): Promise<string> {
-  const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const key = await crypto.subtle.importKey(
+function importHmacKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
     "raw",
     Buffer.from(secret, "utf8"),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
+}
+
+export async function signMediaToken<T extends object>(
+  payload: T,
+  secret: string,
+): Promise<string> {
+  const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const key = await importHmacKey(secret);
   const sig = await crypto.subtle.sign("HMAC", key, Buffer.from(body, "utf8"));
-  const sigB64 = Buffer.from(sig).toString("base64url");
-  return `${body}.${sigB64}`;
+  return `${body}.${Buffer.from(sig).toString("base64url")}`;
 }
 
 export async function verifyMediaToken<T extends { exp: number }>(
@@ -66,13 +70,7 @@ export async function verifyMediaToken<T extends { exp: number }>(
   const body = token.slice(0, dot);
   const sigB64 = token.slice(dot + 1);
   try {
-    const key = await crypto.subtle.importKey(
-      "raw",
-      Buffer.from(secret, "utf8"),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"],
-    );
+    const key = await importHmacKey(secret);
     const expected = new Uint8Array(
       await crypto.subtle.sign("HMAC", key, Buffer.from(body, "utf8")),
     );
@@ -117,7 +115,7 @@ export function registerMediaSignedPutRoute(app: Router<ServerEnv>): void {
       if (buf.byteLength === 0 || buf.byteLength > payload.maxBytes) {
         throw new AppError("VALIDATION_ERROR", 400, "media.fileSizeRange");
       }
-      const sanitizedSvg = (await sanitizeRenderedHtml(Buffer.from(buf).toString("utf8"))).trim();
+      const sanitizedSvg = sanitizeSvg(Buffer.from(buf).toString("utf8")).trim();
       if (!/<svg\b/i.test(sanitizedSvg)) {
         throw new AppError("VALIDATION_ERROR", 400, "media.unsupportedFileType");
       }

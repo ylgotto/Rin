@@ -48,6 +48,66 @@ export const REQUIRED_SDK_SENTINELS: readonly SdkExportSentinel[] = [
     files: ["styles/lightbox.less"],
     symbol: "rin-lightbox-svg-bg",
   },
+  {
+    pkg: "@openrin/web-host",
+    files: ["client/prose-preview.js"],
+    symbol: "enhanceProseContainer",
+  },
+  {
+    pkg: "@openrin/cli",
+    files: ["commands/build-web.js"],
+    symbol: "rin-prose-preview",
+  },
+  {
+    pkg: "@openrin/cli",
+    files: ["commands/build-admin.js"],
+    symbol: "createAdminCodeSplittingGroups",
+  },
+  {
+    pkg: "@openrin/admin-runtime",
+    files: ["lib/resource-api.js"],
+    symbol: "cachedGet",
+  },
+  {
+    pkg: "@openrin/markdown",
+    files: ["text.js"],
+    symbol: "extractPlainText",
+  },
+  {
+    pkg: "@openrin/server",
+    files: ["routes/meta.js"],
+    symbol: "createPublicMetaAppAsync",
+  },
+  {
+    pkg: "@openrin/ui",
+    files: ["styles/web.less"],
+    symbol: "controls-web.less",
+  },
+  {
+    pkg: "@openrin/ui",
+    files: ["dom/table-viewer.js", "dom.js"],
+    symbol: "enhanceProseTables",
+  },
+  {
+    pkg: "@openrin/markdown",
+    files: ["edge.js"],
+    symbol: "sanitizeSvg",
+  },
+  {
+    pkg: "@openrin/core",
+    files: ["settings.js"],
+    symbol: "publicSettings",
+  },
+  {
+    pkg: "@openrin/ui",
+    files: ["dom/lightbox-transform.js"],
+    symbol: "applyRubberBand",
+  },
+  {
+    pkg: "@openrin/plugin-notifications",
+    files: ["server.js"],
+    symbol: "getConfigSchema",
+  },
 ];
 
 export function hasRequiredSdkExports(

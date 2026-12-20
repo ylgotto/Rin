@@ -1,4 +1,5 @@
 import {
+  BLOG_SETTING_KEYS,
   COMMENT_STATUSES,
   type CommentStatus,
   ModerateCommentSchema,
@@ -16,6 +17,11 @@ import { AppError, validateJson } from "@openrin/server/errors";
 import { parseIdParam, parseOptionalPagination } from "@openrin/server/utils";
 import { enqueueApprovedCommentNotifications } from "./comment-notifications.ts";
 import {
+  parseIsoDateOrThrow,
+  resolveSiteOrigin,
+  syncCommentMediaRefs,
+} from "./comment-write-helpers.ts";
+import {
   type AdminCommentRow,
   type EntrySummaryRow,
   mapAdminCommentRow,
@@ -23,28 +29,47 @@ import {
   sanitizeUrl,
 } from "./mappers.ts";
 import { registerAdminCommentWriteRoutes } from "./routes-admin-create.ts";
+import { parseCommentsConfigJson } from "./settings.ts";
 
 export function createAdminCommentsRoutes(emit?: PluginRuntimeContext["emit"]) {
   const app = new Router<ServerEnv>();
   app.use("*", requirePermission("comments:moderate"));
 
   app.get("/entries", async (c) => {
-    const res = await c
-      .get("rawDb")
-      .prepare(
-        "SELECT c.entry_id, e.slug AS entry_slug, e.type AS entry_type, " +
-          "COALESCE(t.title, e.slug) AS entry_title, COUNT(*) AS total_count, " +
-          "SUM(CASE WHEN c.status = 'pending' THEN 1 ELSE 0 END) AS pending_count, " +
-          "SUM(CASE WHEN c.status = 'approved' THEN 1 ELSE 0 END) AS approved_count, " +
-          "SUM(CASE WHEN c.status = 'rejected' THEN 1 ELSE 0 END) AS rejected_count, " +
-          "MAX(c.created_at) AS latest_comment_at FROM comments c " +
-          "INNER JOIN entries e ON c.entry_id = e.id " +
-          "LEFT JOIN entry_translations t ON t.id = (SELECT t2.id FROM entry_translations t2 WHERE t2.entry_id = c.entry_id ORDER BY t2.sort_order ASC, t2.id ASC LIMIT 1) " +
-          "GROUP BY c.entry_id ORDER BY latest_comment_at DESC",
-      )
-      .all<EntrySummaryRow>();
+    const rawDb = c.get("rawDb");
+    const pagination = parseOptionalPagination(c, { defaultLimit: 20, maxLimit: 100 });
+    const limitSql = pagination ? " LIMIT ? OFFSET ?" : " LIMIT 200";
+    const args = pagination ? [pagination.limit, pagination.offset] : [];
+    const countStmt = rawDb.prepare("SELECT COUNT(DISTINCT entry_id) AS total FROM comments");
+    const viewSql = `SELECT entry_id, entry_slug, entry_type, entry_title, total_count, pending_count, approved_count, rejected_count, latest_comment_at FROM v_comment_entry_summaries ORDER BY latest_comment_at DESC${limitSql}`;
+    const fallbackSql =
+      "SELECT agg.entry_id, e.slug AS entry_slug, e.type AS entry_type, " +
+      "COALESCE((SELECT t2.title FROM entry_translations t2 WHERE t2.entry_id = agg.entry_id ORDER BY t2.sort_order ASC, t2.id ASC LIMIT 1), e.slug) AS entry_title, " +
+      "agg.total_count, agg.pending_count, agg.approved_count, agg.rejected_count, agg.latest_comment_at " +
+      "FROM (SELECT c.entry_id, COUNT(*) AS total_count, " +
+      "COUNT(*) FILTER (WHERE c.status = 'pending') AS pending_count, " +
+      "COUNT(*) FILTER (WHERE c.status = 'approved') AS approved_count, " +
+      "COUNT(*) FILTER (WHERE c.status = 'rejected') AS rejected_count, " +
+      "MAX(c.created_at) AS latest_comment_at FROM comments c GROUP BY c.entry_id) agg " +
+      `INNER JOIN entries e ON agg.entry_id = e.id ORDER BY agg.latest_comment_at DESC${limitSql}`;
+    let countRes: D1Result<unknown> | undefined;
+    let res: D1Result<EntrySummaryRow> | undefined;
+    try {
+      [countRes, res] = (await rawDb.batch([countStmt, rawDb.prepare(viewSql).bind(...args)])) as [
+        D1Result<unknown>,
+        D1Result<EntrySummaryRow>,
+      ];
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/no such (?:table|view).*v_comment_entry_summaries/i.test(msg)) throw err;
+      [countRes, res] = (await rawDb.batch([
+        countStmt,
+        rawDb.prepare(fallbackSql).bind(...args),
+      ])) as [D1Result<unknown>, D1Result<EntrySummaryRow>];
+    }
 
-    return c.json({ items: (res.results ?? []).map(mapEntrySummaryRow) });
+    const total = Number((countRes?.results?.[0] as { total?: number } | undefined)?.total ?? 0);
+    return c.json({ items: (res?.results ?? []).map(mapEntrySummaryRow), total });
   });
 
   app.get("/", async (c) => {
@@ -69,7 +94,7 @@ export function createAdminCommentsRoutes(emit?: PluginRuntimeContext["emit"]) {
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const pagination = parseOptionalPagination(c, { defaultLimit: 20, maxLimit: 100 });
 
-    const countSql = `SELECT COUNT(*) AS total FROM comments c INNER JOIN entries e ON c.entry_id = e.id ${whereClause}`;
+    const countSql = `SELECT COUNT(*) AS total FROM comments c ${whereClause}`;
     const listSql =
       "SELECT c.id, c.entry_id, e.slug AS entry_slug, e.type AS entry_type, " +
       "COALESCE((SELECT t.title FROM entry_translations t WHERE t.entry_id = c.entry_id ORDER BY t.sort_order ASC, t.id ASC LIMIT 1), e.slug) AS entry_title, " +
@@ -78,14 +103,21 @@ export function createAdminCommentsRoutes(emit?: PluginRuntimeContext["emit"]) {
       `FROM comments c INNER JOIN entries e ON c.entry_id = e.id LEFT JOIN users u ON c.user_id = u.id ${whereClause} ` +
       `ORDER BY c.created_at DESC, c.id DESC ${pagination ? "LIMIT ? OFFSET ?" : "LIMIT 200"}`;
 
-    const [countRes, result] = await rawDb.batch([
+    const [countRes, result, cfgRes] = await rawDb.batch([
       rawDb.prepare(countSql).bind(...bindArgs),
       rawDb
         .prepare(listSql)
         .bind(...(pagination ? [...bindArgs, pagination.limit, pagination.offset] : bindArgs)),
+      rawDb
+        .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
+        .bind(BLOG_SETTING_KEYS.COMMENTS_CONFIG),
     ]);
     const total = Number((countRes?.results?.[0] as { total?: number } | undefined)?.total ?? 0);
-    const items = ((result?.results ?? []) as AdminCommentRow[]).map(mapAdminCommentRow);
+    const cfgRow = cfgRes?.results?.[0] as { value_json?: string } | undefined;
+    const commentsCfg = parseCommentsConfigJson(cfgRow?.value_json);
+    const items = ((result?.results ?? []) as AdminCommentRow[]).map((r) =>
+      mapAdminCommentRow(r, commentsCfg),
+    );
     return c.json({ items, total });
   });
 
@@ -108,11 +140,10 @@ export function createAdminCommentsRoutes(emit?: PluginRuntimeContext["emit"]) {
         patch.guest_website = sanitizeUrl(input.guestWebsite) ?? "";
       }
       if (input.createdAt !== undefined) {
-        const parsedDate = new Date(input.createdAt);
-        if (Number.isNaN(parsedDate.getTime())) {
-          throw new AppError("VALIDATION_ERROR", 400, "comments.invalidModerationPayload");
-        }
-        patch.created_at = parsedDate.toISOString();
+        patch.created_at = parseIsoDateOrThrow(
+          input.createdAt,
+          "comments.invalidModerationPayload",
+        );
       }
       if (Object.keys(patch).length === 0) {
         throw new AppError("VALIDATION_ERROR", 400, "comments.invalidModerationPayload");
@@ -121,54 +152,51 @@ export function createAdminCommentsRoutes(emit?: PluginRuntimeContext["emit"]) {
       const nowIso = new Date().toISOString();
       patch.updated_at = nowIso;
 
-      const checkPrevStatus = input.status === "approved" && Boolean(resolveTaskQueue(c.env));
-      const stmts: D1PreparedStatement[] = [];
-      if (checkPrevStatus) {
-        stmts.push(rawDb.prepare("SELECT status FROM comments WHERE id = ? LIMIT 1").bind(id));
+      const existing = await rawDb
+        .prepare("SELECT status, entry_id FROM comments WHERE id = ? LIMIT 1")
+        .bind(id)
+        .first<{ status?: string; entry_id?: number }>();
+      if (!existing) {
+        throw new AppError("NOT_FOUND", 404, "comments.notFound");
       }
-      stmts.push(
+      const prevStatus = existing.status ?? null;
+      const affectsPublic = prevStatus === "approved" || input.status === "approved";
+      const stmts: D1PreparedStatement[] = [
         prepUpdate(rawDb, "comments", patch, { id }, { returning: true }),
-        prepareCacheEpochBumpStatement(rawDb, nowIso),
-      );
+      ];
+      if (affectsPublic) {
+        stmts.push(prepareCacheEpochBumpStatement(rawDb, nowIso));
+      }
       const batchResults = await rawDb.batch(stmts);
-      const prevStatus = checkPrevStatus
-        ? ((batchResults[0]?.results?.[0] as { status?: string } | undefined)?.status ?? null)
-        : null;
-      const updateOffset = checkPrevStatus ? 1 : 0;
 
-      const updatedRow = batchResults[updateOffset]?.results?.[0] as
-        | TableRow<"comments">
-        | undefined;
+      const updatedRow = batchResults[0]?.results?.[0] as TableRow<"comments"> | undefined;
       if (!updatedRow?.id) {
         throw new AppError("NOT_FOUND", 404, "comments.notFound");
       }
 
-      const cacheEpoch = parseCacheEpochFromBatchResult(
-        batchResults[updateOffset + 1] as D1Result<{ value_json?: string }> | undefined,
-      );
-      if (prevStatus === "pending" && updatedRow.status === "approved") {
-        const siteOrigin = c.env.SITE_ORIGIN?.trim() || new URL(c.req.url).origin;
-        await enqueueApprovedCommentNotifications(rawDb, c.env, [updatedRow.id], siteOrigin);
-      }
-      if (input.content !== undefined) {
-        await emit?.parallel(
-          "media:sync-references" as never,
-          {
-            db: rawDb,
-            refKind: "comment",
-            refId: updatedRow.id,
-            refLabel: `#${updatedRow.id}`,
-            texts: [updatedRow.content],
-          } as never,
+      const cacheEpoch = affectsPublic
+        ? parseCacheEpochFromBatchResult(
+            batchResults[1] as D1Result<{ value_json?: string }> | undefined,
+          )
+        : undefined;
+      if (prevStatus === "pending" && updatedRow.status === "approved" && resolveTaskQueue(c.env)) {
+        await enqueueApprovedCommentNotifications(
+          rawDb,
+          c.env,
+          [updatedRow.id],
+          resolveSiteOrigin(c.env.SITE_ORIGIN, c.req.url),
         );
       }
-      setCacheScope(c, resourceCacheScope("comment", updatedRow.entry_id));
+      if (input.content !== undefined) {
+        await syncCommentMediaRefs(emit, rawDb, updatedRow.id, [updatedRow.content]);
+      }
+      setCacheScope(c, affectsPublic ? resourceCacheScope("comment", updatedRow.entry_id) : "none");
       return c.json({
         ok: true,
         status: updatedRow.status as CommentStatus,
         content: updatedRow.content,
         entryId: updatedRow.entry_id,
-        cacheEpoch,
+        ...(cacheEpoch !== undefined ? { cacheEpoch } : {}),
       });
     },
   );
@@ -178,22 +206,38 @@ export function createAdminCommentsRoutes(emit?: PluginRuntimeContext["emit"]) {
     const rawDb = c.get("rawDb");
     const nowIso = new Date().toISOString();
 
-    const batchResults = await rawDb.batch([
+    const existing = await rawDb
+      .prepare("SELECT id, status FROM comments WHERE id = ? LIMIT 1")
+      .bind(id)
+      .first<{ id?: number; status?: string }>();
+    if (!existing?.id) {
+      throw new AppError("NOT_FOUND", 404, "comments.notFound");
+    }
+    const affectsPublic = existing.status === "approved";
+
+    const deleteStmts: D1PreparedStatement[] = [
       rawDb.prepare("UPDATE comments SET parent_id = NULL WHERE parent_id = ?").bind(id),
-      rawDb.prepare("DELETE FROM comments WHERE id = ? RETURNING id, entry_id, content").bind(id),
-      prepareCacheEpochBumpStatement(rawDb, nowIso),
-    ]);
+      rawDb
+        .prepare("DELETE FROM comments WHERE id = ? RETURNING id, entry_id, content, status")
+        .bind(id),
+    ];
+    if (affectsPublic) {
+      deleteStmts.push(prepareCacheEpochBumpStatement(rawDb, nowIso));
+    }
+    const batchResults = await rawDb.batch(deleteStmts);
 
     const deletedRow = batchResults[1]?.results?.[0] as
-      | { id?: number; entry_id?: number; content?: string }
+      | { id?: number; entry_id?: number; content?: string; status?: string }
       | undefined;
     if (!deletedRow?.id) {
       throw new AppError("NOT_FOUND", 404, "comments.notFound");
     }
 
-    const cacheEpoch = parseCacheEpochFromBatchResult(
-      batchResults[2] as D1Result<{ value_json?: string }> | undefined,
-    );
+    const cacheEpoch = affectsPublic
+      ? parseCacheEpochFromBatchResult(
+          batchResults[2] as D1Result<{ value_json?: string }> | undefined,
+        )
+      : undefined;
     const extractedKeys =
       ((await emit?.bail(
         "media:extract-keys" as never,
@@ -202,22 +246,19 @@ export function createAdminCommentsRoutes(emit?: PluginRuntimeContext["emit"]) {
         } as never,
       )) as string[] | undefined) ?? [];
     if (extractedKeys.length > 0) {
-      await emit?.parallel(
-        "media:sync-references" as never,
-        {
-          db: rawDb,
-          refKind: "comment",
-          refId: id,
-          refLabel: "",
-          texts: [],
-        } as never,
-      );
+      await syncCommentMediaRefs(emit, rawDb, id, [], "");
     }
     setCacheScope(
       c,
-      deletedRow.entry_id ? resourceCacheScope("comment", deletedRow.entry_id) : "none",
+      affectsPublic && deletedRow.entry_id
+        ? resourceCacheScope("comment", deletedRow.entry_id)
+        : "none",
     );
-    return c.json({ ok: true, entryId: deletedRow.entry_id, cacheEpoch });
+    return c.json({
+      ok: true,
+      entryId: deletedRow.entry_id,
+      ...(cacheEpoch !== undefined ? { cacheEpoch } : {}),
+    });
   });
 
   return app;

@@ -1,9 +1,12 @@
 import "@openrin/blog-core/events";
 import { PUBLIC_ENTRY_LISTED_SQL } from "@openrin/blog-core/fast-reader";
+import { registerBlogPermissions } from "@openrin/blog-core/rbac";
 import { chunkArray } from "@openrin/db";
 import { defineServerPlugin } from "@openrin/plugin-kernel/server";
 import { TAGS_MIGRATIONS } from "./migrations.ts";
 import { tagsEntriesContributor, tagsEntryContributor } from "./server/contributors.ts";
+
+registerBlogPermissions();
 
 export { TAGS_MIGRATIONS };
 
@@ -33,42 +36,66 @@ export const tagsServerPlugin = defineServerPlugin({
       router.lazy("/v1/tags", () => import("./server/routes.ts").then((m) => m.createTagsRoutes())),
     );
 
-    ctx.on("entry:write-batch", ({ entryId, isNew, body, nowIso, statements, db: reqDb }) => {
-      const targetDb = reqDb ?? dbSvc.raw;
-      const rawTags = body.tagSlugs;
-      if (!Array.isArray(rawTags)) return;
-      const cleanSlugs = [...new Set(rawTags.map((t) => slugify(String(t))).filter(Boolean))];
-      if (isNew) {
-        for (const tagSlug of cleanSlugs) {
+    ctx.on(
+      "entry:write-batch",
+      async ({ entryId, entrySlug, isNew, body, nowIso, statements, db: reqDb }) => {
+        const targetDb = reqDb ?? dbSvc.raw;
+        const rawTags = body.tagSlugs;
+        if (!Array.isArray(rawTags)) return;
+        const cleanSlugs = [...new Set(rawTags.map((t) => slugify(String(t))).filter(Boolean))];
+        if (isNew) {
+          for (const tagSlug of cleanSlugs) {
+            statements.push(
+              targetDb
+                .prepare("INSERT OR IGNORE INTO tags (slug, name, created_at) VALUES (?, ?, ?)")
+                .bind(tagSlug, tagSlug, nowIso),
+              entrySlug
+                ? targetDb
+                    .prepare(
+                      "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id, created_at) SELECT e.id, t.id, ? FROM entries e, tags t WHERE e.slug = ? AND t.slug = ? LIMIT 1",
+                    )
+                    .bind(nowIso, entrySlug, tagSlug)
+                : targetDb
+                    .prepare(
+                      "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id, created_at) SELECT ?, id, ? FROM tags WHERE slug = ? LIMIT 1",
+                    )
+                    .bind(entryId, nowIso, tagSlug),
+            );
+          }
+        } else {
+          const existingRes = await targetDb
+            .prepare(
+              "SELECT tg.slug FROM entry_tags et INNER JOIN tags tg ON et.tag_id = tg.id WHERE et.entry_id = ?",
+            )
+            .bind(entryId)
+            .all<{ slug: string }>();
+          const existingSlugs = (existingRes.results ?? []).map((r) => r.slug);
+          const existingSet = new Set(existingSlugs);
+          if (
+            existingSlugs.length === cleanSlugs.length &&
+            existingSet.size === cleanSlugs.length &&
+            cleanSlugs.every((slug) => existingSet.has(slug))
+          ) {
+            return;
+          }
           statements.push(
-            targetDb
-              .prepare("INSERT OR IGNORE INTO tags (slug, name, created_at) VALUES (?, ?, ?)")
-              .bind(tagSlug, tagSlug, nowIso),
-            targetDb
-              .prepare(
-                "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id, created_at) SELECT ?, id, ? FROM tags WHERE slug = ? LIMIT 1",
-              )
-              .bind(entryId, nowIso, tagSlug),
+            targetDb.prepare("DELETE FROM entry_tags WHERE entry_id = ?").bind(entryId),
           );
+          for (const tagSlug of cleanSlugs) {
+            statements.push(
+              targetDb
+                .prepare("INSERT OR IGNORE INTO tags (slug, name, created_at) VALUES (?, ?, ?)")
+                .bind(tagSlug, tagSlug, nowIso),
+              targetDb
+                .prepare(
+                  "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id, created_at) SELECT ?, id, ? FROM tags WHERE slug = ? LIMIT 1",
+                )
+                .bind(entryId, nowIso, tagSlug),
+            );
+          }
         }
-      } else {
-        statements.push(
-          targetDb.prepare("DELETE FROM entry_tags WHERE entry_id = ?").bind(entryId),
-        );
-        for (const tagSlug of cleanSlugs) {
-          statements.push(
-            targetDb
-              .prepare("INSERT OR IGNORE INTO tags (slug, name, created_at) VALUES (?, ?, ?)")
-              .bind(tagSlug, tagSlug, nowIso),
-            targetDb
-              .prepare(
-                "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id, created_at) SELECT ?, id, ? FROM tags WHERE slug = ? LIMIT 1",
-              )
-              .bind(entryId, nowIso, tagSlug),
-          );
-        }
-      }
-    });
+      },
+    );
 
     const applyTagRows = (
       results: ReadonlyArray<{ results?: unknown[] }>,

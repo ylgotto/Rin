@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./image-picker.less";
 import { useAdminI18n } from "@openrin/admin-runtime";
 import { RinButton, RinColumn, RinDialog, RinEmptyState, RinImage, RinRow } from "@openrin/ui";
 
@@ -35,6 +36,7 @@ function pickImage(url: string) {
           type="button"
           class="admin-image-picker-item"
           :title="url"
+          :aria-label="url"
           @click="pickImage(url)"
         >
           <RinImage :src="url" size="sm" alt="" />

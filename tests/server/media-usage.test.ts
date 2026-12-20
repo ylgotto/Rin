@@ -2,11 +2,9 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import {
-  extractReferencedMediaKeys,
-  listMediaWithReferenceCountsAndS3,
-  runMediaRefsBackfillChunk,
-} from "../../plugins/media/src/lib/media-usage.ts";
+import { listMediaWithReferenceCountsAndS3 } from "../../plugins/media/src/lib/media-listing.ts";
+import { extractReferencedMediaKeys } from "../../plugins/media/src/lib/media-refs.ts";
+import { runMediaRefsBackfillChunk } from "../../plugins/media/src/lib/media-usage-backfill.ts";
 import { createSqliteD1Mock } from "./d1-mock.ts";
 
 function setupDb() {
@@ -160,7 +158,7 @@ describe("listMediaWithReferenceCountsAndS3", () => {
 
     // Asset 1: user_avatar + entry 1 + moment 1 + friend 1 + site.avatar = 5
     expect(byId.get(1)?.referenceCount).toBe(5);
-    expect(byId.get(1)?.categories).toEqual(["entry", "branding"]);
+    expect(byId.get(1)?.categories).toEqual(["entry", "branding", "friend"]);
 
     // Asset 2 (extensionless): entry 1 + comment 1 = 2
     expect(byId.get(2)?.referenceCount).toBe(2);

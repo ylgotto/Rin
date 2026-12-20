@@ -6,22 +6,32 @@ import {
   parseCacheEpochFromBatchResult,
   prepareCacheEpochBumpStatement,
 } from "@openrin/core";
-import { insertRow, prepInsert, type TableRow } from "@openrin/db";
 import type { PluginRuntimeContext } from "@openrin/plugin-kernel/server";
 import type { ServerEnv } from "@openrin/server";
 import { resourceCacheScope, setCacheScope } from "@openrin/server/cache-scope";
 import { AppError, validateJson } from "@openrin/server/errors";
 import { enqueueTaskBatch, requireTaskQueue } from "@openrin/server/task-queue";
+import {
+  DEFAULT_FEATURES_JSON,
+  emitAfterPublish,
+  isUniqueSlugError,
+  resolveEntryRefLabel,
+  runWithPinnedAtFallback,
+} from "./entries-shared.ts";
 import { hashEntryPassword } from "./entry-password.ts";
-import { COMPILE_TRANSLATION_TASK, MAX_INLINE_QUEUE_HTML_BYTES } from "./translation-compile.ts";
+import {
+  COMPILE_TRANSLATION_TASK,
+  computeContentHash,
+  MAX_INLINE_QUEUE_HTML_BYTES,
+  utf8ByteLength,
+} from "./translation-compile-constants.ts";
 
-export function isUniqueSlugError(err: unknown): boolean {
-  return err instanceof Error && /UNIQUE constraint failed/i.test(err.message);
-}
+export { isUniqueSlugError };
 
 export function buildCompileTaskPayload(
   entryId: number,
   tr: InferOutput<typeof UpsertEntrySchema>["translations"][number],
+  contentHash?: string,
 ): {
   type: string;
   data: Record<string, unknown>;
@@ -29,38 +39,40 @@ export function buildCompileTaskPayload(
   incomingHtml: string;
 } {
   const incomingHtml = tr.renderedHtml?.trim() ?? "";
-  const hasOversizedHtml = incomingHtml.length > MAX_INLINE_QUEUE_HTML_BYTES;
+  const baseData: Record<string, unknown> = {
+    entryId,
+    locale: tr.locale,
+    ...(contentHash ? { contentHash } : {}),
+  };
+  let hasOversizedHtml = false;
+  let data = baseData;
+  if (incomingHtml) {
+    const inlineData: Record<string, unknown> = {
+      ...baseData,
+      renderedHtml: tr.renderedHtml,
+      toc: tr.toc,
+      features: tr.features,
+      renderVersion: tr.renderVersion,
+      renderMode: tr.renderMode,
+    };
+    hasOversizedHtml =
+      utf8ByteLength(incomingHtml) > MAX_INLINE_QUEUE_HTML_BYTES ||
+      utf8ByteLength(JSON.stringify(inlineData)) > MAX_INLINE_QUEUE_HTML_BYTES;
+    if (!hasOversizedHtml) {
+      data = inlineData;
+    }
+  }
   return {
     hasOversizedHtml,
     incomingHtml,
     type: COMPILE_TRANSLATION_TASK,
-    data: {
-      entryId,
-      locale: tr.locale,
-      ...(incomingHtml
-        ? hasOversizedHtml
-          ? {
-              useStoredHtml: true,
-              toc: tr.toc,
-              features: tr.features,
-              renderVersion: tr.renderVersion,
-              renderMode: tr.renderMode,
-            }
-          : {
-              renderedHtml: tr.renderedHtml,
-              toc: tr.toc,
-              features: tr.features,
-              renderVersion: tr.renderVersion,
-              renderMode: tr.renderMode,
-            }
-        : {}),
-    },
+    data,
   };
 }
 
 export function registerEntryCreateRoute(
   app: Router<ServerEnv>,
-  emit?: PluginRuntimeContext["emit"],
+  _emit?: PluginRuntimeContext["emit"],
 ): void {
   app.post("/", validateJson(UpsertEntrySchema, "entries.invalidPayload"), async (c) => {
     const user = c.get("user")!;
@@ -71,6 +83,7 @@ export function registerEntryCreateRoute(
     const db = c.get("db");
     const input = c.req.valid<InferOutput<typeof UpsertEntrySchema>>("json");
     const rawSlug = input.slug?.trim() ?? "";
+    const pendingSlug = rawSlug || `__pending_${crypto.randomUUID()}`;
     const nowIso = new Date().toISOString();
     const publishedAt =
       input.status === "published" ? (input.publishedAt ?? nowIso) : input.publishedAt;
@@ -80,148 +93,173 @@ export function registerEntryCreateRoute(
     const passwordHash = rawPassword ? await hashEntryPassword(rawPassword) : null;
     const passwordHint = passwordHash ? input.passwordHint?.trim() || null : null;
 
-    let created: TableRow<"entries">;
-    try {
-      created = await insertRow(db, "entries", {
-        slug: rawSlug || `__pending_${crypto.randomUUID()}`,
-        type: input.type,
-        status: input.status,
-        author_id: user.id,
-        cover_image: input.coverImage ?? null,
-        pinned: input.pinned ? 1 : 0,
-        listed: input.listed ? 1 : 0,
-        ...(passwordHash !== null
-          ? { password_hash: passwordHash, password_hint: passwordHint }
-          : {}),
-        published_at: publishedAt,
-        created_at: nowIso,
-        updated_at: nowIso,
-      });
-    } catch (err) {
-      if (rawSlug && isUniqueSlugError(err)) {
-        throw new AppError("CONFLICT", 409, "entries.slugExists", {
-          params: { slug: rawSlug },
-        });
-      }
-      throw err;
-    }
+    requireTaskQueue(c.env);
 
-    const writeStmts: D1PreparedStatement[] = [];
-    if (!rawSlug) {
-      const idStr = String(created.id);
+    const buildEntryInsert = (includePinnedAt: boolean) => {
+      const entryCols = [
+        "slug",
+        "type",
+        "status",
+        "author_id",
+        "cover_image",
+        "pinned",
+        ...(includePinnedAt ? ["pinned_at"] : []),
+        "listed",
+        ...(passwordHash !== null ? ["password_hash", "password_hint"] : []),
+        "published_at",
+        "created_at",
+        "updated_at",
+      ];
+      const entryVals: unknown[] = [
+        pendingSlug,
+        input.type,
+        input.status,
+        user.id,
+        input.coverImage ?? null,
+        input.pinned ? 1 : 0,
+        ...(includePinnedAt ? [input.pinned ? nowIso : null] : []),
+        input.listed ? 1 : 0,
+        ...(passwordHash !== null ? [passwordHash, passwordHint] : []),
+        publishedAt,
+        nowIso,
+        nowIso,
+      ];
+      return db
+        .prepare(
+          `INSERT INTO entries (${entryCols.join(", ")}) VALUES (${entryCols.map(() => "?").join(", ")}) RETURNING id, type, status`,
+        )
+        .bind(...entryVals);
+    };
+    const writeStmts: D1PreparedStatement[] = [buildEntryInsert(true)];
+
+    for (const [sortOrder, tr] of input.translations.entries()) {
       writeStmts.push(
         db
           .prepare(
-            "UPDATE entries SET slug = CASE WHEN EXISTS(SELECT 1 FROM entries WHERE slug = ? AND id != ?) THEN 'post-' || ? ELSE ? END WHERE id = ? RETURNING slug",
+            "INSERT INTO entry_translations (entry_id, locale, title, summary, ai_summary, content_md, rendered_html, toc_json, features_json, render_version, render_mode, plain_text, sort_order, updated_at) SELECT id, ?, ?, ?, ?, ?, '', '[]', ?, 0, 'edge-fallback', '', ?, ? FROM entries WHERE slug = ? LIMIT 1",
           )
-          .bind(idStr, created.id, idStr, idStr, created.id),
+          .bind(
+            tr.locale,
+            tr.title,
+            tr.summary,
+            tr.aiSummary?.trim() || null,
+            tr.contentMd,
+            DEFAULT_FEATURES_JSON,
+            sortOrder,
+            nowIso,
+            pendingSlug,
+          ),
       );
     }
 
     const host = c.get("pluginHost");
-    requireTaskQueue(c.env);
-    const compileTasks: Array<{ type: string; data: Record<string, unknown> }> = [];
-    const defaultFeaturesJson = JSON.stringify({
-      hasCode: false,
-      hasMath: false,
-      hasMermaid: false,
-      hasImages: false,
-    });
-
-    for (const [sortOrder, tr] of input.translations.entries()) {
-      const task = buildCompileTaskPayload(created.id, tr);
-      writeStmts.push(
-        prepInsert(db, "entry_translations", {
-          entry_id: created.id,
-          locale: tr.locale,
-          title: tr.title,
-          summary: tr.summary,
-          ai_summary: tr.aiSummary?.trim() || null,
-          content_md: tr.contentMd,
-          rendered_html: task.hasOversizedHtml ? (tr.renderedHtml ?? "") : "",
-          toc_json: "[]",
-          features_json: defaultFeaturesJson,
-          render_version: 0,
-          render_mode: "edge-fallback",
-          plain_text: "",
-          sort_order: sortOrder,
-          updated_at: nowIso,
-        }),
-      );
-      compileTasks.push({ type: task.type, data: task.data });
-    }
-
     if (host) {
       await host.kernel.events.serial("entry:write-batch", {
         db: db as unknown as RinD1Database,
-        entryId: created.id,
+        entryId: 0,
+        entrySlug: pendingSlug,
         isNew: true,
         body: input as unknown as Record<string, unknown>,
         nowIso,
         statements: writeStmts,
       });
     }
-    writeStmts.push(prepareCacheEpochBumpStatement(db, nowIso));
 
-    const batchResults = await db.batch(writeStmts);
-    const finalSlug = rawSlug
-      ? rawSlug
-      : (((batchResults[0]?.results?.[0] as { slug?: string } | undefined)?.slug ??
-          String(created.id)) as string);
-    const cacheEpoch = parseCacheEpochFromBatchResult(
-      batchResults[batchResults.length - 1] as D1Result<{ value_json?: string }>,
+    const slugUpdateIdx = !rawSlug ? writeStmts.length : -1;
+    if (!rawSlug) {
+      writeStmts.push(
+        db
+          .prepare(
+            "UPDATE entries SET slug = CASE WHEN EXISTS(SELECT 1 FROM entries e2 WHERE e2.slug = CAST(entries.id AS TEXT) AND e2.id != entries.id) THEN 'post-' || entries.id ELSE CAST(entries.id AS TEXT) END WHERE slug = ? RETURNING slug",
+          )
+          .bind(pendingSlug),
+      );
+    }
+    const isPublished = input.status === "published";
+    if (isPublished) {
+      writeStmts.push(prepareCacheEpochBumpStatement(db, nowIso));
+    }
+
+    const batchResults = await runWithPinnedAtFallback(
+      (includePinnedAt) => {
+        if (!includePinnedAt) writeStmts[0] = buildEntryInsert(false);
+        return db.batch(writeStmts);
+      },
+      (err) => {
+        if (rawSlug && isUniqueSlugError(err)) {
+          throw new AppError("CONFLICT", 409, "entries.slugExists", {
+            params: { slug: rawSlug },
+          });
+        }
+        throw err;
+      },
     );
 
+    const createdRow = batchResults[0]?.results?.[0] as
+      | { id: number; type: string; status: string }
+      | undefined;
+    if (!createdRow) {
+      throw AppError.raw("INTERNAL_ERROR", 500, "Failed to create entry");
+    }
+    const createdId = Number(createdRow.id);
+    const createdType = createdRow.type;
+    const createdStatus = createdRow.status;
+    const finalSlug = rawSlug
+      ? rawSlug
+      : ((batchResults[slugUpdateIdx]?.results?.[0] as { slug?: string } | undefined)?.slug ??
+        String(createdId));
+    const cacheEpoch = isPublished
+      ? parseCacheEpochFromBatchResult(
+          batchResults[batchResults.length - 1] as D1Result<{ value_json?: string }>,
+        )
+      : undefined;
+
+    const compileTasks = await Promise.all(
+      input.translations.map(async (tr) => {
+        const contentHash = await computeContentHash(tr.contentMd);
+        const task = buildCompileTaskPayload(createdId, tr, contentHash);
+        return { type: task.type, data: task.data };
+      }),
+    );
     if (compileTasks.length > 0) {
       await enqueueTaskBatch(c.env, compileTasks);
     }
 
-    const refTexts: Array<string | null | undefined> = [input.coverImage];
-    for (const tr of input.translations) {
-      refTexts.push(tr.contentMd || tr.renderedHtml);
-    }
-    const refLabel = input.translations.find((t) => t.title.trim())?.title.trim() || finalSlug;
-    await emit?.parallel(
-      "media:sync-references" as never,
-      {
-        db: c.get("rawDb"),
-        refKind: "entry",
-        refId: created.id,
-        refLabel,
-        texts: refTexts,
-      } as never,
-    );
-
     if (host) {
       await host.kernel.events.parallel("entry:after-create", {
         db: db as unknown as RinD1Database,
-        entryId: created.id,
+        entryId: createdId,
         slug: finalSlug,
-        type: created.type,
-        status: created.status,
+        type: createdType,
+        status: createdStatus,
       });
-      if (created.status === "published") {
-        await host.kernel.events.parallel("entry:after-publish", {
-          db: db as unknown as RinD1Database,
-          env: c.env as unknown as Record<string, unknown>,
-          siteOrigin: c.env.SITE_ORIGIN?.trim() || new URL(c.req.url).origin,
-          entryId: created.id,
+      if (createdStatus === "published") {
+        await emitAfterPublish(host, db, c.env, c.req.url, {
+          entryId: createdId,
           slug: finalSlug,
-          title: refLabel,
-          type: created.type,
+          title: resolveEntryRefLabel(input.translations, finalSlug),
+          type: createdType,
         });
       }
     }
 
     const deferStaticSync =
       compileTasks.length > 0 &&
-      created.status === "published" &&
+      createdStatus === "published" &&
       Boolean(c.env.SITE_ORIGIN?.trim());
     setCacheScope(
       c,
-      created.status === "published" ? resourceCacheScope("entry", created.id) : "none",
+      createdStatus === "published" ? resourceCacheScope("entry", createdId) : "none",
       { deferStaticSync },
     );
-    return c.json({ id: created.id, slug: finalSlug, type: created.type, cacheEpoch }, 201);
+    return c.json(
+      {
+        id: createdId,
+        slug: finalSlug,
+        type: createdType,
+        ...(cacheEpoch !== undefined ? { cacheEpoch } : {}),
+      },
+      201,
+    );
   });
 }

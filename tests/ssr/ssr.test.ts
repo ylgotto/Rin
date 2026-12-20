@@ -6,11 +6,8 @@ import { renderHtmlDocument } from "@openrin/jsx";
 import { themeClassic } from "@openrin/theme-classic";
 import { buildAssetNodes, type WebAssetManifest } from "@openrin/web-host/asset-manifest";
 import { createIslandTracker } from "@openrin/web-host/ssr";
-import {
-  BUNDLED_FEATURE_MANIFESTS,
-  BUNDLED_SERVER_PLUGINS,
-  FORCED_MODULE_IDS,
-} from "../../.rin/generated/server-plugins.ts";
+import { BUNDLED_FEATURE_MANIFESTS } from "../../.rin/generated/feature-manifests.ts";
+import { BUNDLED_SERVER_PLUGINS, FORCED_MODULE_IDS } from "../../.rin/generated/server-plugins.ts";
 import {
   BUNDLED_SSR_PLUGINS,
   BUNDLED_THEME_METADATA_LIST,
@@ -167,9 +164,9 @@ test("StaticComments nests replies inside parent card, stops cyclic ancestry and
   });
   expect(used.has("Comments")).toBe(true);
   const html = await renderHtmlDocument(node);
-  expect(html).toContain('data-rin-island="Comments" data-hydrate="visible"');
+  expect(html).toContain('data-rin-island="Comments" data-hydrate="idle"');
   expect(html).toMatch(
-    /id="comment-1"[^>]*><article class="rin-comment-card"[^>]*>.*?<ol[^>]*class="rin-comment-replies"[^>]*>.*?id="comment-2"[^>]*class="rin-comment-item rin-comment-reply-item"[^>]*><article class="rin-comment-reply">.*?<ol[^>]*class="rin-comment-replies rin-comment-replies-flat"[^>]*>.*?id="comment-5".*?<\/ol><\/li><\/ol><\/article><\/li>.*?id="comment-3"/s,
+    /id="comment-3".*?id="comment-1"[^>]*><article class="rin-comment-card"[^>]*>.*?<ol[^>]*class="rin-comment-replies"[^>]*>.*?id="comment-2"[^>]*class="rin-comment-item rin-comment-reply-item"[^>]*><article class="rin-comment-reply">.*?<ol[^>]*class="rin-comment-replies rin-comment-replies-flat"[^>]*>.*?id="comment-5".*?<\/ol><\/li><\/ol><\/article><\/li>/s,
   );
   expect(html.match(/id="comment-1"/g)).toHaveLength(1);
   expect(html).not.toContain('id="comment-4"');

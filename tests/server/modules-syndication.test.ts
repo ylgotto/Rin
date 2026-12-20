@@ -35,6 +35,12 @@ async function setupModulesEnv() {
       "utf8",
     ),
   );
+  sqlite.exec(
+    readFileSync(resolve(import.meta.dir, "../../migrations/0005_media_variants.sql"), "utf8"),
+  );
+  sqlite.exec(
+    readFileSync(resolve(import.meta.dir, "../../migrations/0011_entry_password.sql"), "utf8"),
+  );
 
   const mockQueue = createMockTaskQueue();
   const r2Store = new Map<string, { bytes: Uint8Array; contentType: string }>();

@@ -1,18 +1,21 @@
 import {
+  coreApi,
   toastApiError,
   useAdminI18n,
   useBatchSelection,
-  useCachedList,
   useTopbarPublicLink,
 } from "@openrin/admin-runtime";
+import { useAdminPaginatedList } from "@openrin/blog-admin";
 import type {
   AdminCommentDTO,
   AdminCommentEntrySummaryDTO,
   CommentStatus,
 } from "@openrin/blog-core/contracts";
+import { resolveEffectiveTimeZone } from "@openrin/contracts/lite";
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { commentsApi } from "./api.ts";
+import { entryPublicHref, resolveBrowserTimeZone } from "./helpers.ts";
 import { useCommentsActions } from "./use-comments-actions.ts";
 
 export const ADMIN_COMMENTS_PAGE_SIZE = 20;
@@ -22,10 +25,14 @@ export function useCommentsPage() {
   const route = useRoute();
   const router = useRouter();
   const filter = ref<"" | CommentStatus>("");
-  const page = ref(1);
-  const total = ref(0);
-  const totalPages = computed(() => Math.max(1, Math.ceil(total.value / ADMIN_COMMENTS_PAGE_SIZE)));
-  const offsetForPage = () => (page.value - 1) * ADMIN_COMMENTS_PAGE_SIZE;
+
+  function readCachedTimeZone(): string {
+    const cached = coreApi.peekSiteBootstrap()?.site ?? coreApi.peekAdminSettings();
+    return cached?.i18n
+      ? resolveEffectiveTimeZone(cached.i18n.timezone, cached.i18n.defaultLocale)
+      : resolveBrowserTimeZone();
+  }
+  const siteTimeZone = ref<string>(readCachedTimeZone());
 
   const selectedEntryId = computed<number | null>(() => {
     const raw = route.query.entryId;
@@ -38,42 +45,56 @@ export function useCommentsPage() {
     return route.query.view === "entries" ? "entries" : "all";
   });
 
+  let clearSelection: () => void = () => {};
   const {
+    page,
+    total,
+    totalPages,
     items,
     loading,
     hasLoaded,
     hydrateFromPeek,
     load: fetchComments,
     optimisticRemove,
-  } = useCachedList<AdminCommentDTO>({
-    peek: () => {
-      const cached = commentsApi.peekAdminComments({
+    goToPage,
+    handleAfterShrink: handleAfterListShrink,
+  } = useAdminPaginatedList<AdminCommentDTO>({
+    pageSize: ADMIN_COMMENTS_PAGE_SIZE,
+    peek: (limit, offset) =>
+      commentsApi.peekAdminComments({
         status: filter.value || undefined,
         entryId: selectedEntryId.value ?? undefined,
-        limit: ADMIN_COMMENTS_PAGE_SIZE,
-        offset: offsetForPage(),
-      });
-      if (cached) total.value = cached.total ?? cached.items.length;
-      return cached?.items;
-    },
-    fetch: async () => {
-      const res = await commentsApi.listAdminComments({
+        limit,
+        offset,
+      }),
+    fetch: (limit, offset) =>
+      commentsApi.listAdminComments({
         status: filter.value || undefined,
         entryId: selectedEntryId.value ?? undefined,
-        limit: ADMIN_COMMENTS_PAGE_SIZE,
-        offset: offsetForPage(),
-      });
-      total.value = res.total ?? res.items.length;
-      return res.items;
-    },
+        limit,
+        offset,
+      }),
     errorMessage: () => t("adminComments.loadFailed"),
+    onPageChange: () => clearSelection(),
+    hydrateOnPageChange: true,
   });
 
-  const entrySummaries = ref<AdminCommentEntrySummaryDTO[]>(
-    commentsApi.peekAdminCommentEntries()?.items ?? [],
+  const entriesPage = ref(1);
+  const getEntriesQueryParams = () =>
+    selectedEntryId.value !== null
+      ? { limit: 100, offset: 0 }
+      : {
+          limit: ADMIN_COMMENTS_PAGE_SIZE,
+          offset: (entriesPage.value - 1) * ADMIN_COMMENTS_PAGE_SIZE,
+        };
+  const initialEntriesPeek = commentsApi.peekAdminCommentEntries(getEntriesQueryParams());
+  const entrySummaries = ref<AdminCommentEntrySummaryDTO[]>(initialEntriesPeek?.items ?? []);
+  const entriesTotal = ref(initialEntriesPeek?.total ?? initialEntriesPeek?.items.length ?? 0);
+  const entriesTotalPages = computed(() =>
+    Math.max(1, Math.ceil(entriesTotal.value / ADMIN_COMMENTS_PAGE_SIZE)),
   );
   const entriesLoading = ref(false);
-  const entriesHasLoaded = ref(entrySummaries.value.length > 0);
+  const entriesHasLoaded = ref(Boolean(initialEntriesPeek));
 
   const activeEntrySummary = computed(() =>
     selectedEntryId.value === null
@@ -89,14 +110,10 @@ export function useCommentsPage() {
 
   const activeEntryPublicHref = computed<string | null>(() => {
     if (selectedEntryId.value === null) return null;
-    if (activeEntrySummary.value) {
-      const slug = encodeURIComponent(activeEntrySummary.value.entrySlug);
-      return activeEntrySummary.value.entryType === "page" ? `/${slug}` : `/post/${slug}`;
-    }
-    const first = items.value.find((item) => item.entryId === selectedEntryId.value);
-    if (!first?.entrySlug) return null;
-    const slug = encodeURIComponent(first.entrySlug);
-    return first.entryType === "page" ? `/${slug}` : `/post/${slug}`;
+    const source =
+      activeEntrySummary.value ??
+      items.value.find((item) => item.entryId === selectedEntryId.value);
+    return source?.entrySlug ? entryPublicHref(source.entrySlug, source.entryType) : null;
   });
 
   useTopbarPublicLink(() => {
@@ -119,6 +136,7 @@ export function useCommentsPage() {
   ]);
 
   const batch = useBatchSelection(items);
+  clearSelection = batch.clearSelection;
   const canBatchApprove = computed(() =>
     batch.selectedItems.value.some((item) => item.status !== "approved"),
   );
@@ -144,17 +162,29 @@ export function useCommentsPage() {
   }
 
   async function loadEntrySummaries(force = false) {
-    const peeked = commentsApi.peekAdminCommentEntries();
+    const query = getEntriesQueryParams();
+    const peeked = commentsApi.peekAdminCommentEntries(query);
     if (peeked && !force) {
       entrySummaries.value = peeked.items;
+      entriesTotal.value = peeked.total ?? peeked.items.length;
       entriesHasLoaded.value = true;
     } else if (!entriesHasLoaded.value) {
       entriesLoading.value = true;
     }
     try {
-      const res = await commentsApi.listAdminCommentEntries(force);
+      const res = await commentsApi.listAdminCommentEntries(query, force);
       entrySummaries.value = res.items;
+      entriesTotal.value = res.total ?? res.items.length;
       entriesHasLoaded.value = true;
+      if (
+        selectedEntryId.value === null &&
+        res.items.length === 0 &&
+        entriesTotal.value > 0 &&
+        entriesPage.value > entriesTotalPages.value
+      ) {
+        entriesPage.value = entriesTotalPages.value;
+        await loadEntrySummaries(true);
+      }
     } catch (err) {
       toastApiError(err, t("adminComments.loadFailed"));
     } finally {
@@ -162,21 +192,11 @@ export function useCommentsPage() {
     }
   }
 
-  async function goToPage(nextPage: number) {
-    const clamped = Math.max(1, Math.min(totalPages.value, Math.floor(nextPage)));
-    if (clamped === page.value) return;
-    page.value = clamped;
-    batch.clearSelection();
-    await load();
-  }
-
-  async function handleAfterListShrink(removedCount: number) {
-    total.value = Math.max(0, total.value - removedCount);
-    if (items.value.length === 0 && page.value > 1) {
-      await goToPage(page.value - 1);
-    } else if (total.value > items.value.length && items.value.length < ADMIN_COMMENTS_PAGE_SIZE) {
-      await load();
-    }
+  async function goToEntriesPage(nextPage: number) {
+    const clamped = Math.max(1, Math.min(entriesTotalPages.value, nextPage));
+    if (clamped === entriesPage.value) return;
+    entriesPage.value = clamped;
+    await loadEntrySummaries();
   }
 
   function selectFilter(tab: "" | CommentStatus) {
@@ -186,58 +206,47 @@ export function useCommentsPage() {
     void load();
   }
 
-  function switchViewMode(mode: "all" | "entries") {
+  const navigate = (query?: Record<string, string>) => {
     batch.clearSelection();
-    void router.push(
-      mode === "entries"
-        ? { path: "/comments", query: { view: "entries" } }
-        : { path: "/comments" },
-    );
-  }
+    void router.push(query ? { path: "/comments", query } : { path: "/comments" });
+  };
+  const switchViewMode = (mode: "all" | "entries") =>
+    navigate(mode === "entries" ? { view: "entries" } : undefined);
+  const openEntryComments = (entryId: number) => navigate({ entryId: String(entryId) });
+  const onEntryDropdownChange = (value: string) => navigate(value ? { entryId: value } : undefined);
+  const backFromEntryFilter = () => navigate({ view: "entries" });
+  const openEntryEditor = (entryId: number) => void router.push(`/entries/${entryId}`);
 
-  function openEntryComments(entryId: number) {
-    batch.clearSelection();
-    void router.push({ path: "/comments", query: { entryId: String(entryId) } });
-  }
-
-  function onEntryDropdownChange(value: string) {
-    batch.clearSelection();
-    void router.push(
-      value ? { path: "/comments", query: { entryId: value } } : { path: "/comments" },
-    );
-  }
-
-  function backFromEntryFilter() {
-    batch.clearSelection();
-    void router.push({ path: "/comments", query: { view: "entries" } });
-  }
-
-  function openEntryEditor(entryId: number) {
-    void router.push(`/entries/${entryId}`);
-  }
+  const syncViewData = (entryId: number | null, mode: "all" | "entries") => {
+    if (mode === "entries") {
+      void loadEntrySummaries();
+    } else {
+      void load();
+      if (entryId !== null) void loadEntrySummaries();
+    }
+  };
 
   watch(
     [selectedEntryId, viewMode],
     ([entryId, mode]) => {
       page.value = 1;
       batch.clearSelection();
-      if (mode === "entries") {
-        void loadEntrySummaries();
-      } else {
-        void load();
-        if (entryId !== null) void loadEntrySummaries();
-      }
+      syncViewData(entryId, mode);
     },
     { flush: "post" },
   );
 
   onMounted(() => {
-    if (viewMode.value === "entries") {
-      void loadEntrySummaries();
-    } else {
-      void load();
-      if (selectedEntryId.value !== null) void loadEntrySummaries();
-    }
+    void coreApi
+      .getSiteBootstrap()
+      .then((res) => {
+        siteTimeZone.value = resolveEffectiveTimeZone(
+          res.site.i18n.timezone,
+          res.site.i18n.defaultLocale,
+        );
+      })
+      .catch(() => {});
+    syncViewData(selectedEntryId.value, viewMode.value);
   });
 
   const actions = useCommentsActions({
@@ -253,6 +262,7 @@ export function useCommentsPage() {
 
   return {
     t,
+    siteTimeZone,
     filter,
     page,
     total,
@@ -263,6 +273,8 @@ export function useCommentsPage() {
     loading,
     hasLoaded,
     entrySummaries,
+    entriesPage,
+    entriesTotal,
     entriesLoading,
     entriesHasLoaded,
     activeEntrySummary,
@@ -273,6 +285,7 @@ export function useCommentsPage() {
     canBatchReject,
     statusLabel,
     goToPage,
+    goToEntriesPage,
     selectFilter,
     switchViewMode,
     openEntryComments,

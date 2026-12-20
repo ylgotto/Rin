@@ -14,7 +14,7 @@ export const tagsEntriesContributor: FastBatchContributor = {
     if (!tagSlug) return null;
     return {
       whereSql:
-        "EXISTS (SELECT 1 FROM entry_tags et INNER JOIN tags tg ON et.tag_id = tg.id WHERE et.entry_id = e.id AND tg.slug = ?)",
+        "e.id IN (SELECT et.entry_id FROM tags tg INNER JOIN entry_tags et ON et.tag_id = tg.id WHERE tg.slug = ?)",
       whereArgs: [tagSlug],
       rtt1Statements: [
         session
@@ -30,6 +30,15 @@ export const tagsEntriesContributor: FastBatchContributor = {
     };
   },
   buildStatements(session, ctx) {
+    if (ctx.pageSubQuery && ctx.pageBindArgs) {
+      return [
+        session
+          .prepare(
+            `SELECT et.entry_id, tg.id AS tag_id, tg.slug, tg.name FROM entry_tags et INNER JOIN tags tg ON et.tag_id = tg.id WHERE et.entry_id IN (${ctx.pageSubQuery})`,
+          )
+          .bind(...ctx.pageBindArgs),
+      ];
+    }
     const entryIds = ctx.entryIds ?? [];
     if (entryIds.length === 0) return [];
     return chunkArray(entryIds, 80).map((chunk) => {

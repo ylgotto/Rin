@@ -17,7 +17,6 @@ import {
 } from "@openrin/blog-core/contracts";
 import {
   type EntryFeatures,
-  type I18nSettings,
   type InferOutput,
   type MediaVariantsLookup,
   rewriteResponsiveImagesInHtml,
@@ -63,6 +62,13 @@ function resolveClientIp(c: RouterContext<ServerEnv>): string {
   return "anon";
 }
 
+async function getContributors(
+  host: ServerEnv["Variables"]["pluginHost"],
+  event: "public:entries-contributors" | "public:entry-contributors",
+): Promise<FastBatchContributor[]> {
+  return host ? ((await host.kernel.events.waterfall(event, [])) as FastBatchContributor[]) : [];
+}
+
 export function createPublicEntriesRoutes(): Router<ServerEnv> {
   const app = new Router<ServerEnv>();
 
@@ -78,13 +84,7 @@ export function createPublicEntriesRoutes(): Router<ServerEnv> {
       Number.isFinite(limitParam) && limitParam > 0 ? Math.min(50, Math.max(1, limitParam)) : 20;
     const requestedLocale = normalizeLocaleTag(c.req.query("locale")) ?? undefined;
 
-    const host = c.get("pluginHost");
-    const contributors = host
-      ? ((await host.kernel.events.waterfall(
-          "public:entries-contributors",
-          [],
-        )) as FastBatchContributor[])
-      : [];
+    const contributors = await getContributors(c.get("pluginHost"), "public:entries-contributors");
     const batch = await fetchPublishedEntriesBatchFast(rawDb, {
       type,
       tagSlug,
@@ -114,19 +114,16 @@ export function createPublicEntriesRoutes(): Router<ServerEnv> {
 
       const loadEntry = (includePasswordCol: boolean) => {
         const pwCol = includePasswordCol ? ", e.password_hash" : "";
-        return isNumericLookup
-          ? session
-              .prepare(
-                `SELECT e.id, e.slug, e.author_id${pwCol} FROM entries e WHERE (e.slug = ? OR e.id = ?) AND ${PUBLIC_ENTRY_VIEWABLE_SQL} ORDER BY CASE WHEN e.slug = ? THEN 0 ELSE 1 END LIMIT 1`,
-              )
-              .bind(slug, numericId, slug)
-              .first<UnlockEntryRow>()
-          : session
-              .prepare(
-                `SELECT e.id, e.slug, e.author_id${pwCol} FROM entries e WHERE e.slug = ? AND ${PUBLIC_ENTRY_VIEWABLE_SQL} LIMIT 1`,
-              )
-              .bind(slug)
-              .first<UnlockEntryRow>();
+        const whereSql = isNumericLookup
+          ? `(e.slug = ? OR e.id = ?) AND ${PUBLIC_ENTRY_VIEWABLE_SQL} ORDER BY CASE WHEN e.slug = ? THEN 0 ELSE 1 END`
+          : `e.slug = ? AND ${PUBLIC_ENTRY_VIEWABLE_SQL}`;
+        const bindArgs = isNumericLookup ? [slug, numericId, slug] : [slug];
+        return session
+          .prepare(
+            `SELECT e.id, e.slug, e.author_id${pwCol} FROM entries e WHERE ${whereSql} LIMIT 1`,
+          )
+          .bind(...bindArgs)
+          .first<UnlockEntryRow>();
       };
 
       let entryRow: UnlockEntryRow | null;
@@ -169,15 +166,24 @@ export function createPublicEntriesRoutes(): Router<ServerEnv> {
         }
       }
 
+      const explicitLocale = normalizeLocaleTag(c.req.query("locale"));
+      const trQuery = explicitLocale
+        ? session
+            .prepare(
+              "SELECT locale, summary, ai_summary, rendered_html, toc_json, features_json FROM entry_translations WHERE entry_id = ? AND (locale = ? OR id = (SELECT id FROM entry_translations WHERE entry_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1)) ORDER BY CASE WHEN locale = ? THEN 0 ELSE 1 END, sort_order ASC, id ASC LIMIT 1",
+            )
+            .bind(entryRow.id, explicitLocale, entryRow.id, explicitLocale)
+        : session
+            .prepare(
+              "SELECT locale, summary, ai_summary, rendered_html, toc_json, features_json FROM entry_translations WHERE entry_id = ? ORDER BY CASE WHEN locale = COALESCE(json_extract((SELECT value_json FROM site_settings WHERE key = ? LIMIT 1), '$.defaultLocale'), ?) THEN 0 ELSE 1 END, sort_order ASC, id ASC LIMIT 1",
+            )
+            .bind(entryRow.id, SETTING_KEYS.I18N_CONFIG, DEFAULT_I18N_SETTINGS.defaultLocale);
+
       const [settingsRes, trRes] = await session.batch([
         session
           .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
-          .bind(SETTING_KEYS.I18N_CONFIG),
-        session
-          .prepare(
-            "SELECT locale, summary, ai_summary, rendered_html, toc_json, features_json FROM entry_translations WHERE entry_id = ? ORDER BY sort_order ASC, id ASC",
-          )
-          .bind(entryRow.id),
+          .bind(SETTING_KEYS.SITE_BLURHASH_ENABLED),
+        trQuery,
       ]);
 
       const trRows = (trRes?.results ?? []) as UnlockTranslationRow[];
@@ -185,34 +191,33 @@ export function createPublicEntriesRoutes(): Router<ServerEnv> {
         throw new AppError("NOT_FOUND", 404, "entries.slugNotFound", { params: { slug } });
       }
 
-      const rawI18n = (settingsRes?.results?.[0] as { value_json?: string } | undefined)
+      const rawBlurhashEnabled = (settingsRes?.results?.[0] as { value_json?: string } | undefined)
         ?.value_json;
-      const i18n = safeJson<I18nSettings>(rawI18n ?? null, DEFAULT_I18N_SETTINGS);
-      const requestedLocale =
-        normalizeLocaleTag(c.req.query("locale")) ?? i18n.defaultLocale ?? "zh-CN";
-      const chosen = trRows.find((t) => t.locale === requestedLocale) ?? trRows[0]!;
+      const blurhashEnabled = safeJson<unknown>(rawBlurhashEnabled ?? null, true) !== false;
+      const chosen = trRows[0]!;
 
-      const host = c.get("pluginHost");
-      const contributors = host
-        ? ((await host.kernel.events.waterfall(
-            "public:entry-contributors",
-            [],
-          )) as FastBatchContributor[])
-        : [];
+      const contributors = await getContributors(c.get("pluginHost"), "public:entry-contributors");
       const batchState: FastBatchState = { extras: {} };
       const mediaUrls = chosen.rendered_html ? extractImageUrlsFromHtml(chosen.rendered_html) : [];
       if (mediaUrls.length > 0) {
+        const afterPromises: Promise<void>[] = [];
         for (const contrib of contributors) {
           if (contrib.afterBatch) {
-            await contrib.afterBatch(session, { mediaUrls }, batchState);
+            afterPromises.push(contrib.afterBatch(session, { mediaUrls }, batchState));
           }
+        }
+        if (afterPromises.length > 0) {
+          await Promise.all(afterPromises);
         }
       }
       const variantsByUrl: MediaVariantsLookup = batchState.variantsByUrl ?? new Map();
 
       const payload: UnlockEntryResponseDTO = {
         ok: true,
-        renderedHtml: rewriteResponsiveImagesInHtml(chosen.rendered_html, "lg", variantsByUrl),
+        renderedHtml: rewriteResponsiveImagesInHtml(chosen.rendered_html, "lg", variantsByUrl, {
+          blurhashLookup: batchState.blurhashByUrl,
+          blurhashEnabled,
+        }),
         toc: safeJson<TocItem[]>(chosen.toc_json, []),
         features: safeJson<EntryFeatures>(chosen.features_json, DEFAULT_FEATURES),
         summary: chosen.summary,
@@ -229,17 +234,13 @@ export function createPublicEntriesRoutes(): Router<ServerEnv> {
 
   app.get("/:slug", async (c) => {
     const slug = c.req.param("slug");
-    const host = c.get("pluginHost");
-    const contributors = host
-      ? ((await host.kernel.events.waterfall(
-          "public:entry-contributors",
-          [],
-        )) as FastBatchContributor[])
-      : [];
+    const explicitLocale = normalizeLocaleTag(c.req.query("locale")) ?? undefined;
+    const contributors = await getContributors(c.get("pluginHost"), "public:entry-contributors");
     const batch = await fetchEntryPageFast(c.get("rawDb"), slug, undefined, {
       contributors,
+      ...(explicitLocale ? { locale: explicitLocale } : {}),
     });
-    const locale = normalizeLocaleTag(c.req.query("locale")) ?? batch.site.i18n.defaultLocale;
+    const locale = explicitLocale ?? batch.site.i18n.defaultLocale;
     const built = batch.buildEntry(locale);
     if (!built) {
       throw new AppError("NOT_FOUND", 404, "entries.slugNotFound", { params: { slug } });

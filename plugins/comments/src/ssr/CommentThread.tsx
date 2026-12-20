@@ -4,17 +4,27 @@ import type { TranslateFn } from "@openrin/i18n/async";
 import { Avatar } from "@openrin/theme-sdk";
 import { Badge, Column, Icon, Row, Text } from "@openrin/ui/ssr";
 import { Reply } from "lucide";
+import { formatDateTimeInTz } from "../lib/format-time.ts";
 
 interface Props {
   comment: CommentDTO;
   byId: ReadonlyMap<number, CommentDTO>;
   childrenByParent: ReadonlyMap<number, CommentDTO[]>;
   depth: number;
+  timezone?: string;
   t: TranslateFn;
   visitedIds: ReadonlySet<number>;
 }
 
-export function CommentThread({ comment, byId, childrenByParent, depth, t, visitedIds }: Props) {
+export function CommentThread({
+  comment,
+  byId,
+  childrenByParent,
+  depth,
+  timezone = "UTC",
+  t,
+  visitedIds,
+}: Props) {
   const nextVisited = new Set(visitedIds).add(comment.id);
   const children = depth < 6 ? (childrenByParent.get(comment.id) ?? []) : [];
   const replies = children.filter((child) => !nextVisited.has(child.id));
@@ -26,8 +36,13 @@ export function CommentThread({ comment, byId, childrenByParent, depth, t, visit
     : "rin-comment-replies";
   const itemClass = isReply ? "rin-comment-item rin-comment-reply-item" : "rin-comment-item";
 
+  const authorName = (
+    <Text size="xs" weight="medium" truncate>
+      {comment.authorName}
+    </Text>
+  );
   const content = (
-    <Column gap={2}>
+    <Column gap={2} data-rin-comment-content="">
       <Row gap={2} align="center" justify="between" wrap>
         <Row gap={2} align="center">
           <Avatar
@@ -36,7 +51,7 @@ export function CommentThread({ comment, byId, childrenByParent, depth, t, visit
             size="sm"
             data-rin-comment-avatar=""
           />
-          <Row gap={2} align="center">
+          <Row gap={2} align="center" wrap>
             {website && /^https?:\/\//i.test(website) ? (
               <a
                 href={website}
@@ -44,23 +59,28 @@ export function CommentThread({ comment, byId, childrenByParent, depth, t, visit
                 rel="noopener noreferrer"
                 class="rin-comment-author-link"
               >
-                <Text size="xs" weight="medium" truncate>
-                  {comment.authorName}
-                </Text>
+                {authorName}
               </a>
             ) : (
-              <Text size="xs" weight="medium" truncate>
-                {comment.authorName}
-              </Text>
+              authorName
             )}
             {comment.isRegisteredUser && <Badge tone="accent">{t("comments.authorBadge")}</Badge>}
+            {depth >= 2 && parentComment && (
+              <a
+                href={`#comment-${parentComment.id}`}
+                class="rin-comment-parent-link"
+                data-rin-island-trigger="Comments"
+              >
+                {t("comments.repliedTo", { name: parentComment.authorName })}
+              </a>
+            )}
           </Row>
         </Row>
 
         <Row gap={3} align="center">
-          <Text as="time" size="xs" tone="muted">
-            {comment.createdAt.slice(0, 16).replace("T", " ")}
-          </Text>
+          <time class="rin-text" data-tone="muted" data-size="xs" datetime={comment.createdAt}>
+            {formatDateTimeInTz(comment.createdAt, timezone)}
+          </time>
           <button
             type="button"
             data-rin-comment-reply-btn=""
@@ -74,12 +94,6 @@ export function CommentThread({ comment, byId, childrenByParent, depth, t, visit
           </button>
         </Row>
       </Row>
-
-      {depth >= 2 && parentComment && (
-        <a href={`#comment-${parentComment.id}`} class="rin-comment-parent-link">
-          {t("comments.repliedTo", { name: parentComment.authorName })}
-        </a>
-      )}
 
       <p class="rin-comment-body" data-rin-comment-body="">
         {comment.content}
@@ -97,6 +111,7 @@ export function CommentThread({ comment, byId, childrenByParent, depth, t, visit
             byId={byId}
             childrenByParent={childrenByParent}
             depth={depth + 1}
+            timezone={timezone}
             t={t}
             visitedIds={nextVisited}
           />
@@ -105,7 +120,13 @@ export function CommentThread({ comment, byId, childrenByParent, depth, t, visit
     ) : null;
 
   return (
-    <li id={`comment-${comment.id}`} data-rin-comment-item="" class={itemClass}>
+    <li
+      id={`comment-${comment.id}`}
+      data-rin-comment-item=""
+      data-rin-comment-time={comment.createdAt}
+      data-rin-comment-id={comment.id}
+      class={itemClass}
+    >
       {isReply ? (
         <>
           <article class="rin-comment-reply">{content}</article>
