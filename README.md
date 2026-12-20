@@ -10,7 +10,7 @@ An edge-first, modular open-source blogging platform built on **Sync Micro-JSX**
 
 ---
 
-## Quick Start 
+## Quick Start
 
 ```bash
 bun install
